@@ -1,0 +1,6 @@
+{
+  "name": "PennyWise – Personal Expense & Savings Manager",
+  "description": "Multi-user personal expense, income, budget, and savings management platform with real-time financial analytics, receipt scanning, and savings goal tracking.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
