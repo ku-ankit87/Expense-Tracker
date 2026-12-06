@@ -62,7 +62,7 @@ export function BudgetsPage({
         method: 'POST',
         body: JSON.stringify({
           periodType,
-          categoryId: periodType === 'category' ? Number(categoryId) : null,
+          categoryId: periodType === 'category' ? categoryId : null,
           amount: Number(amount),
           alertThresholdPct: 80,
         }),
@@ -76,7 +76,7 @@ export function BudgetsPage({
     }
   };
 
-  const handleDeleteBudget = async (id: number) => {
+  const handleDeleteBudget = async (id: string) => {
     await apiFetch(`/api/budgets/${id}`, { method: 'DELETE' });
     onToast('Budget removed.');
     loadBudgets();

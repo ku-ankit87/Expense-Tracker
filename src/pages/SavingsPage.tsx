@@ -56,7 +56,7 @@ export function SavingsPage({
   });
 
   // Transfer amounts map
-  const [transferMap, setTransferMap] = useState<Record<number, string>>({});
+  const [transferMap, setTransferMap] = useState<Record<string, string>>({});
 
   // Challenge creation
   const [chalForm, setChalForm] = useState({
@@ -110,7 +110,7 @@ export function SavingsPage({
     }
   };
 
-  const handleTransfer = async (goalId: number, type: 'deposit' | 'withdrawal') => {
+  const handleTransfer = async (goalId: string, type: 'deposit' | 'withdrawal') => {
     const val = Number(transferMap[goalId]);
     if (!Number.isFinite(val) || val <= 0) {
       onToast('Enter a valid amount.');
@@ -130,7 +130,7 @@ export function SavingsPage({
     }
   };
 
-  const handleDeleteGoal = async (id: number) => {
+  const handleDeleteGoal = async (id: string) => {
     if (!window.confirm('Delete this savings goal and its history?')) return;
     await apiFetch(`/api/savings/${id}`, { method: 'DELETE' });
     onToast('Savings goal deleted.');
@@ -146,7 +146,7 @@ export function SavingsPage({
         body: JSON.stringify({
           ...chalForm,
           targetAmount: Number(chalForm.targetAmount || 0),
-          categoryId: chalForm.categoryId ? Number(chalForm.categoryId) : null,
+          categoryId: chalForm.categoryId || null,
         }),
       });
       setChalForm((p) => ({ ...p, title: '', description: '' }));
@@ -157,7 +157,7 @@ export function SavingsPage({
     }
   };
 
-  const handleCheckInChallenge = async (id: number) => {
+  const handleCheckInChallenge = async (id: string) => {
     await apiFetch(`/api/challenges/${id}/log`, {
       method: 'POST',
       body: JSON.stringify({ savedAmount: 250, notes: 'Completed daily check-in' }),
@@ -166,7 +166,7 @@ export function SavingsPage({
     loadAll();
   };
 
-  const handleCompleteChallenge = async (id: number) => {
+  const handleCompleteChallenge = async (id: string) => {
     await apiFetch(`/api/challenges/${id}/status`, {
       method: 'PATCH',
       body: JSON.stringify({ status: 'completed' }),

@@ -17,7 +17,7 @@ export function NotificationsPage({
 }: NotificationsPageProps) {
   const unreadCount = notifications.filter((n) => !n.is_read).length;
 
-  const markRead = async (id: number) => {
+  const markRead = async (id: string) => {
     await apiFetch(`/api/notifications/${id}/read`, { method: 'PATCH' });
     onRefresh();
   };
@@ -28,7 +28,7 @@ export function NotificationsPage({
     onRefresh();
   };
 
-  const deleteNotif = async (id: number) => {
+  const deleteNotif = async (id: string) => {
     await apiFetch(`/api/notifications/${id}`, { method: 'DELETE' });
     onToast('Notification deleted.');
     onRefresh();

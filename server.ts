@@ -30,7 +30,11 @@ import {
   resolveDateRange,
   rupeesToPaise,
 } from './server/finance';
-import { extractReceiptDetails, generateFinancialInsights } from './server/ai';
+import {
+  extractReceiptDetails,
+  generateFinancialInsights,
+  generateFinancialInsightsFromSnapshot,
+} from './server/ai';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -394,6 +398,54 @@ app.get('/api/insights', requireAuth, async (req: AuthedRequest, res) => {
     res.json(insights);
   } catch (err) {
     console.error('Insights error:', err);
+    res.status(500).json({ error: 'Unable to generate insights right now.' });
+  }
+});
+
+app.post('/api/insights', async (req, res) => {
+  const b = req.body ?? {};
+  const toFinite = (val: unknown, fallback = 0) => {
+    const n = Number(val);
+    return Number.isFinite(n) && Math.abs(n) <= 1000000000 ? n : fallback;
+  };
+  const topCategories = Array.isArray(b.topCategories)
+    ? b.topCategories.slice(0, 8).map((c: Record<string, unknown>) => ({
+        name: typeof c?.name === 'string' ? c.name.slice(0, 60) : 'Other',
+        spent: toFinite(c?.spent, 0),
+        percentage: toFinite(c?.percentage, 0),
+      }))
+    : [];
+  const comparisonCategories = Array.isArray(b.comparisonCategories)
+    ? b.comparisonCategories.slice(0, 10).map((c: Record<string, unknown>) => ({
+        name: typeof c?.name === 'string' ? c.name.slice(0, 60) : 'Other',
+        current: toFinite(c?.current, 0),
+        previous: toFinite(c?.previous, 0),
+        changePct:
+          c?.changePct === null || c?.changePct === undefined ? null : toFinite(c.changePct, 0),
+      }))
+    : [];
+
+  try {
+    const insights = await generateFinancialInsightsFromSnapshot({
+      monthlyBudget: toFinite(b.monthlyBudget, 30000),
+      spent: toFinite(b.spent, 0),
+      spendingPercentage: toFinite(b.spendingPercentage, 0),
+      remainingBudget: toFinite(b.remainingBudget, 0),
+      income: toFinite(b.income, 0),
+      netSavings: toFinite(b.netSavings, 0),
+      savingsRate: toFinite(b.savingsRate, 0),
+      todaySpent: toFinite(b.todaySpent, 0),
+      predictedMonthlyExpense: toFinite(b.predictedMonthlyExpense, 0),
+      expenseChangePct:
+        b.expenseChangePct === null || b.expenseChangePct === undefined
+          ? null
+          : toFinite(b.expenseChangePct, 0),
+      topCategories,
+      comparisonCategories,
+    });
+    res.json(insights);
+  } catch (err) {
+    console.error('Stateless insights error:', err);
     res.status(500).json({ error: 'Unable to generate insights right now.' });
   }
 });
@@ -1336,8 +1388,7 @@ app.delete('/api/notifications/:id', requireAuth, (req: AuthedRequest, res) => {
 
 // ---------------- RECEIPT SCANNER (OCR) ----------------
 
-app.post('/api/receipts/scan', requireAuth, async (req: AuthedRequest, res) => {
-  const userId = req.user!.id;
+app.post('/api/receipts/scan', async (req, res) => {
   const { fileName, imageDataUrl } = req.body ?? {};
   if (typeof fileName !== 'string' || typeof imageDataUrl !== 'string') {
     res.status(400).json({ error: 'Receipt image file is required.' });
@@ -1360,24 +1411,8 @@ app.post('/api/receipts/scan', requireAuth, async (req: AuthedRequest, res) => {
   try {
     const safeName = path.basename(fileName).slice(0, 120);
     const extracted = await extractReceiptDetails(base64Data, mimeType, safeName);
-    const info = db
-      .prepare(
-        `INSERT INTO receipts (user_id, file_name, mime_type, image_data_url, merchant, extracted_amount_paise, extracted_date, raw_text, status)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending')`
-      )
-      .run(
-        userId,
-        safeName,
-        mimeType,
-        imageDataUrl,
-        extracted.merchant,
-        extracted.amount ? rupeesToPaise(extracted.amount) : null,
-        extracted.date,
-        extracted.rawText
-      );
-
     res.json({
-      receiptId: Number(info.lastInsertRowid),
+      receiptId: String(Date.now()),
       extracted,
     });
   } catch (err) {

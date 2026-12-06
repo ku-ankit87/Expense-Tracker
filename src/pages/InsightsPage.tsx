@@ -43,7 +43,7 @@ export function InsightsPage({
   // Receipt OCR Workbench state
   const [scanning, setScanning] = useState(false);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
-  const [receiptId, setReceiptId] = useState<number | null>(null);
+  const [receiptId, setReceiptId] = useState<string | null>(null);
   const [ocrForm, setOcrForm] = useState({
     merchant: '',
     amount: '',
@@ -101,7 +101,7 @@ export function InsightsPage({
       setPreviewUrl(dataUrl);
 
       const res = await apiFetch<{
-        receiptId: number;
+        receiptId: string;
         extracted: {
           merchant: string;
           amount: number | null;
@@ -148,8 +148,8 @@ export function InsightsPage({
         title: ocrForm.merchant.trim(),
         amount: num,
         txDate: ocrForm.date,
-        categoryId: Number(ocrForm.categoryId),
-        paymentMethodId: Number(ocrForm.paymentMethodId),
+        categoryId: ocrForm.categoryId,
+        paymentMethodId: ocrForm.paymentMethodId,
         notes: 'Verified from scanned receipt',
         receiptId,
       }),

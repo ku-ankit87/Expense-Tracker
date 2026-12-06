@@ -32,11 +32,25 @@ export interface InsightResult {
   savingsTip: string;
 }
 
-export async function generateFinancialInsights(userId: number): Promise<InsightResult> {
-  const dash = getDashboardData(userId, 'month');
-  const analytics = getAnalyticsChartsData(userId, 'month');
+export interface InsightsSnapshotInput {
+  monthlyBudget: number;
+  spent: number;
+  spendingPercentage: number;
+  remainingBudget: number;
+  income: number;
+  netSavings: number;
+  savingsRate: number;
+  todaySpent: number;
+  predictedMonthlyExpense: number;
+  expenseChangePct: number | null;
+  topCategories: Array<{ name: string; spent: number; percentage: number }>;
+  comparisonCategories: Array<{ name: string; current: number; previous: number; changePct: number | null }>;
+}
 
-  const topCategories = dash.categoryBreakdown
+export async function generateFinancialInsightsFromSnapshot(
+  snapshot: InsightsSnapshotInput
+): Promise<InsightResult> {
+  const topCategories = snapshot.topCategories
     .filter((c) => c.spent > 0)
     .slice(0, 5)
     .map((c) => `${c.name}: ₹${c.spent} (${c.percentage}%)`)
@@ -46,12 +60,12 @@ export async function generateFinancialInsights(userId: number): Promise<Insight
   if (ai) {
     try {
       const prompt = `Analyze this user's personal finance snapshot in INR (₹) and provide practical, concise, accurate insights:
-- Monthly Budget: ₹${dash.summary.monthlyBudget}
-- Current Month Spent: ₹${dash.summary.spent} (${dash.summary.spendingPercentage}% of budget)
-- Current Month Income: ₹${dash.summary.income}
-- Savings Rate: ${dash.summary.savingsRate}%
-- Predicted Month-End Expense: ₹${analytics.prediction.predictedMonthlyExpense}
-- Month-over-Month Expense Change: ${analytics.comparison.expenseChangePct ?? 'N/A'}%
+- Monthly Budget: ₹${snapshot.monthlyBudget}
+- Current Month Spent: ₹${snapshot.spent} (${snapshot.spendingPercentage}% of budget)
+- Current Month Income: ₹${snapshot.income}
+- Savings Rate: ${snapshot.savingsRate}%
+- Predicted Month-End Expense: ₹${snapshot.predictedMonthlyExpense}
+- Month-over-Month Expense Change: ${snapshot.expenseChangePct ?? 'N/A'}%
 - Top Categories: ${topCategories || 'No expenses recorded yet'}
 Return structured JSON with headline, 4 specific insights, spendingPattern summary, and one actionable savingsTip.`;
 
@@ -108,9 +122,8 @@ Return structured JSON with headline, 4 specific insights, spendingPattern summa
 
   // Rule-based fallback
   const insights: InsightResult['insights'] = [];
-  const topCat = dash.categoryBreakdown.find((c) => c.spent > 0);
-  const compCats = analytics.comparison.categories;
-  const biggestIncrease = compCats.find((c) => (c.changePct ?? 0) > 10);
+  const topCat = snapshot.topCategories.find((c) => c.spent > 0);
+  const biggestIncrease = snapshot.comparisonCategories.find((c) => (c.changePct ?? 0) > 10);
 
   if (biggestIncrease) {
     insights.push({
@@ -126,35 +139,35 @@ Return structured JSON with headline, 4 specific insights, spendingPattern summa
     });
   }
 
-  if (analytics.prediction.predictedMonthlyExpense > dash.summary.monthlyBudget) {
+  if (snapshot.predictedMonthlyExpense > snapshot.monthlyBudget) {
     insights.push({
       title: 'Projected to exceed monthly budget',
-      detail: `At your current pace, estimated month-end spending is ₹${analytics.prediction.predictedMonthlyExpense.toLocaleString('en-IN')} against your ₹${dash.summary.monthlyBudget.toLocaleString('en-IN')} budget.`,
+      detail: `At your current pace, estimated month-end spending is ₹${snapshot.predictedMonthlyExpense.toLocaleString('en-IN')} against your ₹${snapshot.monthlyBudget.toLocaleString('en-IN')} budget.`,
       impact: 'warning',
     });
   } else {
     insights.push({
       title: 'On pace to finish within budget',
-      detail: `Estimated month-end spending is ₹${analytics.prediction.predictedMonthlyExpense.toLocaleString('en-IN')}, leaving a projected ₹${(dash.summary.monthlyBudget - analytics.prediction.predictedMonthlyExpense).toLocaleString('en-IN')} buffer.`,
+      detail: `Estimated month-end spending is ₹${snapshot.predictedMonthlyExpense.toLocaleString('en-IN')}, leaving a projected ₹${(snapshot.monthlyBudget - snapshot.predictedMonthlyExpense).toLocaleString('en-IN')} buffer.`,
       impact: 'positive',
     });
   }
 
-  if (dash.summary.savingsRate >= 25) {
+  if (snapshot.savingsRate >= 25) {
     insights.push({
-      title: `Strong ${dash.summary.savingsRate}% monthly savings rate`,
-      detail: `You have retained ₹${dash.summary.netSavings.toLocaleString('en-IN')} in net savings this month.`,
+      title: `Strong ${snapshot.savingsRate}% monthly savings rate`,
+      detail: `You have retained ₹${snapshot.netSavings.toLocaleString('en-IN')} in net savings this month.`,
       impact: 'positive',
     });
   } else {
     insights.push({
-      title: `Current savings rate is ${dash.summary.savingsRate}%`,
+      title: `Current savings rate is ${snapshot.savingsRate}%`,
       detail: 'Allocating 10–15% of discretionary shopping or dining expenses to a savings goal can boost your monthly buffer.',
       impact: 'action',
     });
   }
 
-  const discretionary = dash.categoryBreakdown.find((c) =>
+  const discretionary = snapshot.topCategories.find((c) =>
     ['Shopping', 'Entertainment', 'Food'].includes(c.name) && c.spent > 0
   );
   if (discretionary) {
@@ -169,16 +182,39 @@ Return structured JSON with headline, 4 specific insights, spendingPattern summa
   return {
     source: 'rule-based',
     headline:
-      dash.summary.spendingPercentage >= 80
-        ? `Watch closely: ${dash.summary.spendingPercentage}% of your monthly budget is already spent.`
-        : `Steady control: ${dash.summary.spendingPercentage}% spent with ₹${dash.summary.remainingBudget.toLocaleString('en-IN')} remaining.`,
+      snapshot.spendingPercentage >= 80
+        ? `Watch closely: ${snapshot.spendingPercentage}% of your monthly budget is already spent.`
+        : `Steady control: ${snapshot.spendingPercentage}% spent with ₹${snapshot.remainingBudget.toLocaleString('en-IN')} remaining.`,
     insights,
     spendingPattern: topCat
-      ? `Your primary expenditure driver is ${topCat.name} (${topCat.percentage}% of expenses), with ₹${dash.summary.todaySpent.toLocaleString('en-IN')} spent today.`
+      ? `Your primary expenditure driver is ${topCat.name} (${topCat.percentage}% of expenses), with ₹${snapshot.todaySpent.toLocaleString('en-IN')} spent today.`
       : 'Add expenses to unlock detailed spending pattern recognition.',
     savingsTip:
       'Use automated weekly transfers into your Emergency Fund right after income credits to protect your savings target.',
   };
+}
+
+export async function generateFinancialInsights(userId: number): Promise<InsightResult> {
+  const dash = getDashboardData(userId, 'month');
+  const analytics = getAnalyticsChartsData(userId, 'month');
+
+  return generateFinancialInsightsFromSnapshot({
+    monthlyBudget: dash.summary.monthlyBudget,
+    spent: dash.summary.spent,
+    spendingPercentage: dash.summary.spendingPercentage,
+    remainingBudget: dash.summary.remainingBudget,
+    income: dash.summary.income,
+    netSavings: dash.summary.netSavings,
+    savingsRate: dash.summary.savingsRate,
+    todaySpent: dash.summary.todaySpent,
+    predictedMonthlyExpense: analytics.prediction.predictedMonthlyExpense,
+    expenseChangePct: analytics.comparison.expenseChangePct,
+    topCategories: dash.categoryBreakdown
+      .filter((c) => c.spent > 0)
+      .slice(0, 5)
+      .map((c) => ({ name: c.name, spent: c.spent, percentage: c.percentage })),
+    comparisonCategories: analytics.comparison.categories.slice(0, 8),
+  });
 }
 
 export interface ReceiptOcrResult {

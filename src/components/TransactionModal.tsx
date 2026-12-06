@@ -112,11 +112,11 @@ export function TransactionModal({
   const [amount, setAmount] = useState('');
   const [txDate, setTxDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [txTime, setTxTime] = useState('');
-  const [categoryId, setCategoryId] = useState<number>(0);
-  const [paymentMethodId, setPaymentMethodId] = useState<number>(0);
+  const [categoryId, setCategoryId] = useState<string>('');
+  const [paymentMethodId, setPaymentMethodId] = useState<string>('');
   const [notes, setNotes] = useState('');
   const [isRefund, setIsRefund] = useState(false);
-  const [receiptId, setReceiptId] = useState<number | null>(null);
+  const [receiptId, setReceiptId] = useState<string | null>(null);
   const [ocrText, setOcrText] = useState('');
   const [droppedFileName, setDroppedFileName] = useState('');
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
@@ -156,8 +156,8 @@ export function TransactionModal({
       setTxDate(new Date().toISOString().slice(0, 10));
       setTxTime(new Date().toTimeString().slice(0, 5));
       const defaultCat = categories.find((c) => c.type === initialType);
-      setCategoryId(defaultCat?.id ?? 0);
-      setPaymentMethodId(paymentMethods[0]?.id ?? 0);
+      setCategoryId(defaultCat?.id ?? '');
+      setPaymentMethodId(paymentMethods[0]?.id ?? '');
       setNotes('');
       setIsRefund(false);
     }
@@ -166,7 +166,7 @@ export function TransactionModal({
   useEffect(() => {
     if (!open) return;
     if (!filteredCats.some((c) => c.id === categoryId)) {
-      setCategoryId(filteredCats[0]?.id ?? 0);
+      setCategoryId(filteredCats[0]?.id ?? '');
     }
   }, [type, filteredCats, categoryId, open]);
 
@@ -218,7 +218,7 @@ export function TransactionModal({
       setPreviewUrl(dataUrl);
 
       const res = await apiFetch<{
-        receiptId: number;
+        receiptId: string;
         extracted: {
           merchant: string;
           amount: number | null;
@@ -602,7 +602,7 @@ export function TransactionModal({
               </label>
               <select
                 value={categoryId}
-                onChange={(e) => setCategoryId(Number(e.target.value))}
+                onChange={(e) => setCategoryId(e.target.value)}
                 className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-emerald-600 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-white"
               >
                 {filteredCats.map((c) => (
@@ -618,7 +618,7 @@ export function TransactionModal({
               </label>
               <select
                 value={paymentMethodId}
-                onChange={(e) => setPaymentMethodId(Number(e.target.value))}
+                onChange={(e) => setPaymentMethodId(e.target.value)}
                 className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-emerald-600 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-white"
               >
                 {paymentMethods.map((pm) => (

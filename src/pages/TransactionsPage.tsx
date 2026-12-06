@@ -138,7 +138,7 @@ export function TransactionsPage({
     loadRecurring();
   }, [loadTransactions, loadRecurring, refreshKey]);
 
-  const handleDelete = async (id: number) => {
+  const handleDelete = async (id: string) => {
     if (!window.confirm('Delete this transaction permanently?')) return;
     await apiFetch(`/api/transactions/${id}`, { method: 'DELETE' });
     onToast('Transaction deleted.');
@@ -153,8 +153,8 @@ export function TransactionsPage({
         body: JSON.stringify({
           ...recForm,
           amount: Number(recForm.amount),
-          categoryId: Number(recForm.categoryId || categories.find((c) => c.type === 'expense')?.id),
-          paymentMethodId: Number(recForm.paymentMethodId || paymentMethods[0]?.id),
+          categoryId: recForm.categoryId || categories.find((c) => c.type === 'expense')?.id || '',
+          paymentMethodId: recForm.paymentMethodId || paymentMethods[0]?.id || '',
         }),
       });
       setRecForm((p) => ({ ...p, title: '', amount: '' }));
@@ -165,7 +165,7 @@ export function TransactionsPage({
     }
   };
 
-  const handlePayRecurring = async (id: number) => {
+  const handlePayRecurring = async (id: string) => {
     try {
       await apiFetch(`/api/recurring/${id}/pay`, { method: 'POST' });
       onToast('Recurring bill paid and recorded.');
@@ -176,7 +176,7 @@ export function TransactionsPage({
     }
   };
 
-  const handleDeleteRecurring = async (id: number) => {
+  const handleDeleteRecurring = async (id: string) => {
     await apiFetch(`/api/recurring/${id}`, { method: 'DELETE' });
     onToast('Recurring bill removed.');
     loadRecurring();

@@ -1,33 +1,47 @@
-let inMemoryToken: string | null = null;
+import { getActiveInsightsSnapshot, handleWorkspaceApiRequest } from './firestoreStore';
 
-export function setAuthToken(token: string | null): void {
-  inMemoryToken = token;
+export function setAuthToken(_token: string | null): void {
+  // Auth state is managed by Firebase Auth and persistent Demo workspace storage.
 }
 
 export async function apiFetch<T = unknown>(
   url: string,
   options: RequestInit = {}
 ): Promise<T> {
-  const headers = new Headers(options.headers);
-  headers.set('X-Requested-With', 'PennyWise');
-  if (options.body && !headers.has('Content-Type')) {
-    headers.set('Content-Type', 'application/json');
-  }
-  if (inMemoryToken) {
-    headers.set('Authorization', `Bearer ${inMemoryToken}`);
+  const parsedUrl = new URL(url, 'http://localhost');
+
+  if (parsedUrl.pathname === '/api/receipts/scan') {
+    const headers = new Headers(options.headers);
+    headers.set('X-Requested-With', 'PennyWise');
+    if (options.body && !headers.has('Content-Type')) {
+      headers.set('Content-Type', 'application/json');
+    }
+    const res = await fetch(url, { ...options, headers });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || `Request failed (${res.status})`);
+    }
+    return data as T;
   }
 
-  const res = await fetch(url, {
-    ...options,
-    headers,
-    credentials: 'include',
-  });
-
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error(data.error || `Request failed (${res.status})`);
+  if (parsedUrl.pathname === '/api/insights') {
+    const snapshot = await getActiveInsightsSnapshot();
+    const res = await fetch('/api/insights', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'PennyWise',
+      },
+      body: JSON.stringify(snapshot),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || `Request failed (${res.status})`);
+    }
+    return data as T;
   }
-  return data as T;
+
+  return handleWorkspaceApiRequest<T>(url, options);
 }
 
 const CURRENCY_SYMBOLS: Record<string, string> = {

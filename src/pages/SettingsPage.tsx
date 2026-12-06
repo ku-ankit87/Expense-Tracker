@@ -1,6 +1,7 @@
 import { useState } from 'react';
-import { Download, KeyRound, Pencil, Plus, Trash2 } from 'lucide-react';
+import { CloudCheck, Download, HardDrive, Pencil, Plus, ShieldCheck, Trash2 } from 'lucide-react';
 import { apiFetch } from '../lib/api';
+import { auth } from '../lib/firebase';
 import type {
   CategoryItem,
   NotificationSettings,
@@ -38,15 +39,11 @@ export function SettingsPage({
     theme: user.theme,
   });
 
-  const [passwordForm, setPasswordForm] = useState({
-    currentPassword: '',
-    newPassword: '',
-  });
-
   const [newCat, setNewCat] = useState({ name: '', type: 'expense' as 'expense' | 'income', color: '#059669' });
-  const [editingCatId, setEditingCatId] = useState<number | null>(null);
+  const [editingCatId, setEditingCatId] = useState<string | null>(null);
   const [editingCatName, setEditingCatName] = useState('');
   const [newPm, setNewPm] = useState('');
+  const isCloudAccount = Boolean(auth.currentUser);
 
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -67,20 +64,6 @@ export function SettingsPage({
       onToast('Profile and preferences saved.');
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Failed to save profile');
-    }
-  };
-
-  const handleChangePassword = async (e: React.FormEvent) => {
-    e.preventDefault();
-    try {
-      await apiFetch('/api/profile/change-password', {
-        method: 'POST',
-        body: JSON.stringify(passwordForm),
-      });
-      setPasswordForm({ currentPassword: '', newPassword: '' });
-      onToast('Password changed successfully.');
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Could not change password');
     }
   };
 
@@ -125,7 +108,7 @@ export function SettingsPage({
     onDataChanged();
   };
 
-  const handleDeleteCategory = async (id: number) => {
+  const handleDeleteCategory = async (id: string) => {
     try {
       await apiFetch(`/api/categories/${id}`, { method: 'DELETE' });
       onToast('Category deleted.');
@@ -298,46 +281,43 @@ export function SettingsPage({
           </button>
         </form>
 
-        {/* Password & Notification Preferences */}
+        {/* Sync & Notification Preferences */}
         <div className="space-y-6 lg:col-span-6">
-          <form
-            onSubmit={handleChangePassword}
-            className="space-y-3 rounded-2xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900"
-          >
+          <div className="rounded-2xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900">
             <div className="flex items-center gap-2">
-              <KeyRound className="h-4 w-4 text-emerald-600" />
+              <ShieldCheck className="h-4 w-4 text-emerald-600" />
               <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
-                Change Password
+                Sync &amp; Account Security
               </h2>
             </div>
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <input
-                type="password"
-                required
-                placeholder="Current password"
-                value={passwordForm.currentPassword}
-                onChange={(e) =>
-                  setPasswordForm((p) => ({ ...p, currentPassword: e.target.value }))
-                }
-                className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-800"
-              />
-              <input
-                type="password"
-                required
-                minLength={8}
-                placeholder="New password (min 8 chars)"
-                value={passwordForm.newPassword}
-                onChange={(e) => setPasswordForm((p) => ({ ...p, newPassword: e.target.value }))}
-                className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-800"
-              />
+            <div className="mt-3 flex items-start gap-3 rounded-xl border border-emerald-200/70 bg-emerald-50/50 p-3.5 text-xs dark:border-emerald-900/50 dark:bg-emerald-950/20">
+              {isCloudAccount ? (
+                <>
+                  <CloudCheck className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                  <div>
+                    <div className="font-semibold text-slate-900 dark:text-white">
+                      Google Cloud Sync Active
+                    </div>
+                    <p className="mt-0.5 text-slate-600 dark:text-slate-300">
+                      Signed in as {user.email}. All transactions, budgets, goals, and settings are automatically saved to your private cloud workspace.
+                    </p>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <HardDrive className="mt-0.5 h-4 w-4 shrink-0 text-teal-600 dark:text-teal-400" />
+                  <div>
+                    <div className="font-semibold text-slate-900 dark:text-white">
+                      Local Demo Persistence Active
+                    </div>
+                    <p className="mt-0.5 text-slate-600 dark:text-slate-300">
+                      Changes in the Demo Account are saved in this browser. Sign in with Google from the account menu to sync across devices.
+                    </p>
+                  </div>
+                </>
+              )}
             </div>
-            <button
-              type="submit"
-              className="rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 dark:bg-emerald-600"
-            >
-              Update Password
-            </button>
-          </form>
+          </div>
 
           <div className="rounded-2xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900">
             <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">

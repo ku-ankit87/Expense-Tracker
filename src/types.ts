@@ -22,7 +22,7 @@ export type DatePeriod =
   | 'custom';
 
 export interface UserProfile {
-  id: number;
+  id: string;
   name: string;
   email: string;
   openingBalance: number;
@@ -42,7 +42,7 @@ export interface NotificationSettings {
 }
 
 export interface CategoryItem {
-  id: number;
+  id: string;
   name: string;
   type: 'expense' | 'income';
   icon: string;
@@ -51,21 +51,21 @@ export interface CategoryItem {
 }
 
 export interface PaymentMethodItem {
-  id: number;
+  id: string;
   name: string;
   icon: string;
   is_default: number;
 }
 
 export interface TransactionItem {
-  id: number;
+  id: string;
   type: 'expense' | 'income';
   title: string;
   amount: number;
   tx_date: string;
   tx_time: string | null;
-  category_id: number;
-  payment_method_id: number;
+  category_id: string;
+  payment_method_id: string;
   category_name: string;
   category_icon: string;
   category_color: string;
@@ -102,7 +102,7 @@ export interface DashboardResponse {
     todaySpent: number;
   };
   categoryBreakdown: Array<{
-    id: number;
+    id: string;
     name: string;
     icon: string;
     color: string;
@@ -145,9 +145,9 @@ export interface AnalyticsResponse {
 }
 
 export interface BudgetItem {
-  id: number;
+  id: string;
   period_type: 'monthly' | 'weekly' | 'daily' | 'category';
-  category_id: number | null;
+  category_id: string | null;
   category_name?: string;
   category_color?: string;
   amount: number;
@@ -159,7 +159,7 @@ export interface BudgetItem {
 }
 
 export interface SavingsGoalItem {
-  id: number;
+  id: string;
   name: string;
   target: number;
   saved: number;
@@ -170,8 +170,8 @@ export interface SavingsGoalItem {
 }
 
 export interface SavingsHistoryItem {
-  id: number;
-  goal_id: number;
+  id: string;
+  goal_id: string;
   goal_name: string;
   type: 'deposit' | 'withdrawal';
   amount: number;
@@ -180,7 +180,7 @@ export interface SavingsHistoryItem {
 }
 
 export interface RecurringItem {
-  id: number;
+  id: string;
   title: string;
   type: 'expense' | 'income';
   amount: number;
@@ -189,15 +189,15 @@ export interface RecurringItem {
   next_run_date: string;
   last_generated_date: string | null;
   status: 'paid' | 'unpaid';
-  category_id: number;
-  payment_method_id: number;
+  category_id: string;
+  payment_method_id: string;
   category_name: string;
   payment_method_name: string;
   reminder_days: number;
 }
 
 export interface NotificationItem {
-  id: number;
+  id: string;
   type: string;
   title: string;
   message: string;
@@ -207,10 +207,10 @@ export interface NotificationItem {
 }
 
 export interface ChallengeItem {
-  id: number;
+  id: string;
   title: string;
   description: string;
-  category_id: number | null;
+  category_id: string | null;
   category_name?: string;
   targetAmount: number;
   loggedSaved: number;
@@ -221,8 +221,8 @@ export interface ChallengeItem {
 }
 
 export interface NetWorthData {
-  assets: Array<{ id: number; name: string; category: string; amount: number; notes: string }>;
-  liabilities: Array<{ id: number; name: string; category: string; amount: number; notes: string }>;
+  assets: Array<{ id: string; name: string; category: string; amount: number; notes: string }>;
+  liabilities: Array<{ id: string; name: string; category: string; amount: number; notes: string }>;
   totalAssets: number;
   totalLiabilities: number;
   netWorth: number;

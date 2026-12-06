@@ -4,6 +4,7 @@
  */
 
 import { useCallback, useEffect, useState } from 'react';
+import { onAuthStateChanged, signOut } from 'firebase/auth';
 import {
   BarChart3,
   Bell,
@@ -30,7 +31,14 @@ import { AnimatePresence, MotionConfig, motion } from 'motion/react';
 import { AuthScreen } from './components/AuthScreen';
 import { InteractiveBackground } from './components/InteractiveBackground';
 import { TransactionModal } from './components/TransactionModal';
-import { apiFetch, setAuthToken } from './lib/api';
+import { apiFetch } from './lib/api';
+import { auth } from './lib/firebase';
+import {
+  clearStoreCache,
+  deactivateDemoMode,
+  ensureFirebaseUserWorkspace,
+  isDemoModeActive,
+} from './lib/firestoreStore';
 import { AnalyticsPage } from './pages/AnalyticsPage';
 import { BudgetsPage } from './pages/BudgetsPage';
 import { CalendarPage } from './pages/CalendarPage';
@@ -123,16 +131,32 @@ export default function App() {
   }, [user?.theme]);
 
   useEffect(() => {
-    apiFetch<{ user: UserProfile; notificationSettings: NotificationSettings }>('/api/auth/me')
-      .then((res) => {
-        setUser(res.user);
-        setNotifSettings(res.notificationSettings);
-      })
-      .catch(() => {
-        setAuthToken(null);
+    const unsubscribe = onAuthStateChanged(auth, async (fbUser) => {
+      try {
+        if (fbUser) {
+          deactivateDemoMode();
+          const ws = await ensureFirebaseUserWorkspace(fbUser);
+          setUser(ws.user);
+          setNotifSettings(ws.notificationSettings);
+        } else if (isDemoModeActive()) {
+          const res = await apiFetch<{
+            user: UserProfile;
+            notificationSettings: NotificationSettings;
+          }>('/api/auth/me');
+          setUser(res.user);
+          setNotifSettings(res.notificationSettings);
+        } else {
+          clearStoreCache();
+          setUser(null);
+        }
+      } catch (err) {
+        console.error('Auth restore error:', err);
         setUser(null);
-      })
-      .finally(() => setBooting(false));
+      } finally {
+        setBooting(false);
+      }
+    });
+    return () => unsubscribe();
   }, []);
 
   const loadMetadata = useCallback(async () => {
@@ -205,8 +229,11 @@ export default function App() {
   };
 
   const handleLogout = async () => {
-    await apiFetch('/api/auth/logout', { method: 'POST' }).catch(() => {});
-    setAuthToken(null);
+    deactivateDemoMode();
+    clearStoreCache();
+    if (auth.currentUser) {
+      await signOut(auth).catch(() => {});
+    }
     setProfileMenuOpen(false);
     setAccountModalOpen(false);
     setUser(null);
