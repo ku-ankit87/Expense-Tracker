@@ -12,7 +12,26 @@ const dbPath = path.join(dataDir, 'pennywise.db');
 export const db = new Database(dbPath);
 
 db.pragma('journal_mode = WAL');
+db.pragma('synchronous = FULL');
+db.pragma('wal_autocheckpoint = 100');
 db.pragma('foreign_keys = ON');
+
+export function checkpointDatabase(): void {
+  try {
+    db.pragma('wal_checkpoint(TRUNCATE)');
+  } catch {
+    // ignore if db already closed
+  }
+}
+
+export function closeDatabase(): void {
+  try {
+    checkpointDatabase();
+    db.close();
+  } catch {
+    // ignore if already closed
+  }
+}
 
 export function hashPassword(password: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -35,8 +54,10 @@ export function initializeDatabase(): void {
     CREATE TABLE IF NOT EXISTS users (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       name TEXT NOT NULL,
+      username TEXT UNIQUE COLLATE NOCASE,
       email TEXT NOT NULL UNIQUE COLLATE NOCASE,
       password_hash TEXT NOT NULL,
+      recovery_pin_hash TEXT,
       opening_balance_paise INTEGER NOT NULL DEFAULT 0,
       currency TEXT NOT NULL DEFAULT 'INR',
       date_format TEXT NOT NULL DEFAULT 'DD/MM/YYYY',
@@ -267,6 +288,18 @@ export function initializeDatabase(): void {
       FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
     );
   `);
+
+  const userCols = db.prepare(`PRAGMA table_info(users)`).all() as Array<{ name: string }>;
+  const colNames = new Set(userCols.map((c) => c.name));
+  if (!colNames.has('username')) {
+    db.exec(`ALTER TABLE users ADD COLUMN username TEXT`);
+  }
+  if (!colNames.has('recovery_pin_hash')) {
+    db.exec(`ALTER TABLE users ADD COLUMN recovery_pin_hash TEXT`);
+  }
+  db.exec(
+    `CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username ON users(username COLLATE NOCASE) WHERE username IS NOT NULL`
+  );
 }
 
 export const DEFAULT_EXPENSE_CATEGORIES = [
@@ -347,20 +380,23 @@ function formatDate(d: Date): string {
 export function ensureDemoAccount(): number {
   const demoEmail = 'arjun.mehta@pennywise.app';
   const existing = db
-    .prepare(`SELECT id FROM users WHERE email = ?`)
-    .get(demoEmail) as { id: number } | undefined;
+    .prepare(`SELECT id, username FROM users WHERE email = ?`)
+    .get(demoEmail) as { id: number; username: string | null } | undefined;
 
   if (existing) {
+    if (!existing.username) {
+      db.prepare(`UPDATE users SET username = ? WHERE id = ?`).run('arjun', existing.id);
+    }
     return existing.id;
   }
 
   const txResult = db.transaction(() => {
     const info = db
       .prepare(
-        `INSERT INTO users (name, email, password_hash, opening_balance_paise, currency, date_format, theme, daily_limit_paise)
-         VALUES (?, ?, ?, ?, 'INR', 'DD/MM/YYYY', 'light', 150000)`
+        `INSERT INTO users (name, username, email, password_hash, opening_balance_paise, currency, date_format, theme, daily_limit_paise)
+         VALUES (?, ?, ?, ?, ?, 'INR', 'DD/MM/YYYY', 'light', 150000)`
       )
-      .run('Arjun Mehta', demoEmail, hashPassword('PennyWiseDemo2026!'), 2500000);
+      .run('Arjun Mehta', 'arjun', demoEmail, hashPassword('PennyWiseDemo2026!'), 2500000);
 
     const userId = Number(info.lastInsertRowid);
     seedUserDefaults(userId, 3000000);

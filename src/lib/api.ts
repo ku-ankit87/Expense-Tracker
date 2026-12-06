@@ -1,44 +1,115 @@
-import { getActiveInsightsSnapshot, handleWorkspaceApiRequest } from './firestoreStore';
+import { auth } from './firebase';
+import {
+  getActiveInsightsSnapshot,
+  handleWorkspaceApiRequest,
+  isDemoModeActive,
+} from './firestoreStore';
 
-export function setAuthToken(_token: string | null): void {
-  // Auth state is managed by Firebase Auth and persistent Demo workspace storage.
+export type AuthMode = 'server' | 'firebase' | 'demo' | null;
+
+let inMemoryToken: string | null = null;
+let currentAuthMode: AuthMode = null;
+
+export function setAuthToken(token: string | null): void {
+  inMemoryToken = token;
 }
+
+export function setAuthMode(mode: AuthMode): void {
+  currentAuthMode = mode;
+}
+
+export function getAuthMode(): AuthMode {
+  return currentAuthMode;
+}
+
+const ID_KEYS = new Set([
+  'id',
+  'category_id',
+  'payment_method_id',
+  'goal_id',
+  'user_id',
+  'receipt_id',
+  'recurring_id',
+]);
+
+function normalizeServerIds<T>(value: T): T {
+  if (Array.isArray(value)) {
+    return value.map((item) => normalizeServerIds(item)) as unknown as T;
+  }
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (ID_KEYS.has(k) && typeof v === 'number') {
+        out[k] = String(v);
+      } else {
+        out[k] = normalizeServerIds(v);
+      }
+    }
+    return out as T;
+  }
+  return value;
+}
+
+async function serverFetch<T = unknown>(url: string, options: RequestInit = {}): Promise<T> {
+  const headers = new Headers(options.headers);
+  headers.set('X-Requested-With', 'PennyWise');
+  if (options.body && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+  if (inMemoryToken && !headers.has('Authorization')) {
+    headers.set('Authorization', `Bearer ${inMemoryToken}`);
+  }
+
+  const res = await fetch(url, {
+    ...options,
+    credentials: 'include',
+    headers,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error((data as { error?: string }).error || `Request failed (${res.status})`);
+  }
+  return normalizeServerIds(data as T);
+}
+
+const SERVER_ONLY_AUTH_PATHS = new Set([
+  '/api/auth/register',
+  '/api/auth/login',
+  '/api/auth/forgot-password',
+  '/api/auth/reset-password',
+  '/api/auth/logout',
+  '/api/profile/change-password',
+  '/api/profile/recovery-pin',
+]);
 
 export async function apiFetch<T = unknown>(
   url: string,
   options: RequestInit = {}
 ): Promise<T> {
   const parsedUrl = new URL(url, 'http://localhost');
+  const pathname = parsedUrl.pathname;
 
-  if (parsedUrl.pathname === '/api/receipts/scan') {
-    const headers = new Headers(options.headers);
-    headers.set('X-Requested-With', 'PennyWise');
-    if (options.body && !headers.has('Content-Type')) {
-      headers.set('Content-Type', 'application/json');
-    }
-    const res = await fetch(url, { ...options, headers });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      throw new Error(data.error || `Request failed (${res.status})`);
-    }
-    return data as T;
+  if (pathname === '/api/receipts/scan' || SERVER_ONLY_AUTH_PATHS.has(pathname)) {
+    return serverFetch<T>(url, options);
   }
 
-  if (parsedUrl.pathname === '/api/insights') {
+  const useServerWorkspace =
+    currentAuthMode === 'server' ||
+    (currentAuthMode === null && !auth.currentUser && !isDemoModeActive());
+
+  if (pathname === '/api/insights') {
+    if (useServerWorkspace) {
+      return serverFetch<T>('/api/insights', { method: 'GET' });
+    }
     const snapshot = await getActiveInsightsSnapshot();
-    const res = await fetch('/api/insights', {
+    return serverFetch<T>('/api/insights', {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Requested-With': 'PennyWise',
-      },
       body: JSON.stringify(snapshot),
     });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      throw new Error(data.error || `Request failed (${res.status})`);
-    }
-    return data as T;
+  }
+
+  if (useServerWorkspace) {
+    return serverFetch<T>(url, options);
   }
 
   return handleWorkspaceApiRequest<T>(url, options);

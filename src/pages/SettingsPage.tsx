@@ -1,6 +1,20 @@
-import { useState } from 'react';
-import { CloudCheck, Download, HardDrive, Pencil, Plus, ShieldCheck, Trash2 } from 'lucide-react';
-import { apiFetch } from '../lib/api';
+import { useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  AtSign,
+  CloudCheck,
+  Database,
+  Download,
+  HardDrive,
+  KeyRound,
+  Lock,
+  Pencil,
+  Plus,
+  ShieldCheck,
+  Trash2,
+  Upload,
+} from 'lucide-react';
+import { apiFetch, getAuthMode } from '../lib/api';
 import { auth } from '../lib/firebase';
 import type {
   CategoryItem,
@@ -17,6 +31,7 @@ interface SettingsPageProps {
   onProfileUpdated: (user: UserProfile) => void;
   onNotifSettingsUpdated: (s: NotificationSettings) => void;
   onDataChanged: () => void;
+  onAccountDeleted: () => void;
   onToast: (msg: string) => void;
 }
 
@@ -28,10 +43,12 @@ export function SettingsPage({
   onProfileUpdated,
   onNotifSettingsUpdated,
   onDataChanged,
+  onAccountDeleted,
   onToast,
 }: SettingsPageProps) {
   const [profileForm, setProfileForm] = useState({
     name: user.name,
+    username: user.username || '',
     openingBalance: String(user.openingBalance),
     dailyLimit: String(user.dailyLimit),
     currency: user.currency,
@@ -43,15 +60,59 @@ export function SettingsPage({
   const [editingCatId, setEditingCatId] = useState<string | null>(null);
   const [editingCatName, setEditingCatName] = useState('');
   const [newPm, setNewPm] = useState('');
-  const isCloudAccount = Boolean(auth.currentUser);
+  const [pwdForm, setPwdForm] = useState({ currentPassword: '', newPassword: '' });
+  const [pinForm, setPinForm] = useState({ currentPassword: '', recoveryPin: '' });
+  const [deleteOpen, setDeleteOpen] = useState(false);
+  const [deletePassword, setDeletePassword] = useState('');
+  const [deleteConfirmText, setDeleteConfirmText] = useState('');
+  const [deletingAccount, setDeletingAccount] = useState(false);
+  const importInputRef = useRef<HTMLInputElement | null>(null);
+
+  const authMode = getAuthMode();
+  const isCloudAccount = authMode === 'firebase' || Boolean(auth.currentUser);
+  const isServerAccount = authMode === 'server' || user.authProvider === 'password';
+
+  const handleChangePassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      const res = await apiFetch<{ message: string }>('/api/profile/change-password', {
+        method: 'POST',
+        body: JSON.stringify(pwdForm),
+      });
+      setPwdForm({ currentPassword: '', newPassword: '' });
+      onToast(res.message || 'Password updated.');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Unable to change password.');
+    }
+  };
+
+  const handleUpdatePin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      const res = await apiFetch<{ message: string }>('/api/profile/recovery-pin', {
+        method: 'POST',
+        body: JSON.stringify(pinForm),
+      });
+      setPinForm({ currentPassword: '', recoveryPin: '' });
+      onToast(res.message || 'Recovery PIN updated.');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Unable to update Recovery PIN.');
+    }
+  };
 
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
+    const cleanUsername = profileForm.username.trim().toLowerCase();
+    if (cleanUsername && !/^[a-z0-9._-]{3,30}$/.test(cleanUsername)) {
+      onToast('Username must be 3–30 chars using letters, numbers, ., _, or -.');
+      return;
+    }
     try {
       const res = await apiFetch<{ user: UserProfile }>('/api/profile', {
         method: 'PATCH',
         body: JSON.stringify({
           name: profileForm.name,
+          ...(cleanUsername ? { username: cleanUsername } : {}),
           openingBalance: Number(profileForm.openingBalance),
           dailyLimit: Number(profileForm.dailyLimit),
           currency: profileForm.currency,
@@ -60,10 +121,52 @@ export function SettingsPage({
         }),
       });
       onProfileUpdated(res.user);
+      setProfileForm((p) => ({ ...p, username: res.user.username || p.username }));
       onDataChanged();
       onToast('Profile and preferences saved.');
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Failed to save profile');
+    }
+  };
+
+  const handleImportJson = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      const res = await apiFetch<{ importedCount: number }>('/api/import/full', {
+        method: 'POST',
+        body: JSON.stringify(parsed),
+      });
+      onDataChanged();
+      onToast(`Restored ${res.importedCount} items from backup.`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Invalid backup file.');
+    }
+  };
+
+  const handleDeleteWholeAccount = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (deleteConfirmText.trim().toUpperCase() !== 'DELETE') {
+      onToast('Type DELETE to confirm permanent account deletion.');
+      return;
+    }
+    if (isServerAccount && !deletePassword) {
+      onToast('Enter your current password to delete your account.');
+      return;
+    }
+    setDeletingAccount(true);
+    try {
+      await apiFetch('/api/account/delete', {
+        method: 'POST',
+        body: JSON.stringify({ password: deletePassword }),
+      });
+      onAccountDeleted();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Unable to delete account.');
+      setDeletingAccount(false);
     }
   };
 
@@ -181,15 +284,31 @@ export function SettingsPage({
             </div>
             <div>
               <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                Email (Read-only)
+                Username
               </label>
-              <input
-                type="email"
-                disabled
-                value={user.email}
-                className="mt-1 w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-500 dark:border-slate-700 dark:bg-slate-800/50"
-              />
+              <div className="relative mt-1">
+                <AtSign className="pointer-events-none absolute left-2.5 top-2.5 h-3.5 w-3.5 text-slate-400" />
+                <input
+                  type="text"
+                  placeholder="set_username"
+                  value={profileForm.username}
+                  onChange={(e) => setProfileForm((p) => ({ ...p, username: e.target.value }))}
+                  className="w-full rounded-lg border border-slate-200 bg-white py-2 pl-8 pr-3 text-xs dark:border-slate-700 dark:bg-slate-800"
+                />
+              </div>
             </div>
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+              Email (Read-only)
+            </label>
+            <input
+              type="email"
+              disabled
+              value={user.email}
+              className="mt-1 w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-500 dark:border-slate-700 dark:bg-slate-800/50"
+            />
           </div>
 
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
@@ -299,7 +418,19 @@ export function SettingsPage({
                       Google Cloud Sync Active
                     </div>
                     <p className="mt-0.5 text-slate-600 dark:text-slate-300">
-                      Signed in as {user.email}. All transactions, budgets, goals, and settings are automatically saved to your private cloud workspace.
+                      Signed in as {user.email}. All transactions, budgets, goals, and settings are automatically saved to your cloud workspace.
+                    </p>
+                  </div>
+                </>
+              ) : isServerAccount ? (
+                <>
+                  <Database className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                  <div>
+                    <div className="font-semibold text-slate-900 dark:text-white">
+                      Account Sync &amp; Session Active
+                    </div>
+                    <p className="mt-0.5 text-slate-600 dark:text-slate-300">
+                      Signed in as {user.username ? `@${user.username} (${user.email})` : user.email}. Progress &amp; login stay saved when you close or reopen the app.
                     </p>
                   </div>
                 </>
@@ -311,12 +442,82 @@ export function SettingsPage({
                       Local Demo Persistence Active
                     </div>
                     <p className="mt-0.5 text-slate-600 dark:text-slate-300">
-                      Changes in the Demo Account are saved in this browser. Sign in with Google from the account menu to sync across devices.
+                      Changes in the Demo Account are saved in this browser. Sign up with email &amp; username from the account menu anytime.
                     </p>
                   </div>
                 </>
               )}
             </div>
+
+            {isServerAccount && (
+              <div className="mt-4 grid grid-cols-1 gap-4 border-t border-slate-100 pt-4 sm:grid-cols-2 dark:border-slate-800">
+                <form onSubmit={handleChangePassword} className="space-y-2">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-800 dark:text-slate-200">
+                    <Lock className="h-3.5 w-3.5 text-emerald-600" />
+                    <span>Change Password</span>
+                  </div>
+                  <input
+                    type="password"
+                    required
+                    placeholder="Current password"
+                    value={pwdForm.currentPassword}
+                    onChange={(e) => setPwdForm((p) => ({ ...p, currentPassword: e.target.value }))}
+                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-800"
+                  />
+                  <input
+                    type="password"
+                    required
+                    minLength={8}
+                    placeholder="New password (8+ chars)"
+                    value={pwdForm.newPassword}
+                    onChange={(e) => setPwdForm((p) => ({ ...p, newPassword: e.target.value }))}
+                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-800"
+                  />
+                  <button
+                    type="submit"
+                    className="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 dark:bg-emerald-600 dark:hover:bg-emerald-700"
+                  >
+                    Update Password
+                  </button>
+                </form>
+
+                <form onSubmit={handleUpdatePin} className="space-y-2">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-800 dark:text-slate-200">
+                    <KeyRound className="h-3.5 w-3.5 text-emerald-600" />
+                    <span>Recovery PIN (4-6 digits)</span>
+                  </div>
+                  <input
+                    type="password"
+                    required
+                    placeholder="Current password"
+                    value={pinForm.currentPassword}
+                    onChange={(e) => setPinForm((p) => ({ ...p, currentPassword: e.target.value }))}
+                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-800"
+                  />
+                  <input
+                    type="password"
+                    required
+                    inputMode="numeric"
+                    maxLength={6}
+                    placeholder="New PIN (4-6 digits)"
+                    value={pinForm.recoveryPin}
+                    onChange={(e) =>
+                      setPinForm((p) => ({
+                        ...p,
+                        recoveryPin: e.target.value.replace(/\D/g, '').slice(0, 6),
+                      }))
+                    }
+                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-800"
+                  />
+                  <button
+                    type="submit"
+                    className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-100 dark:hover:bg-slate-800"
+                  >
+                    Save Recovery PIN
+                  </button>
+                </form>
+              </div>
+            )}
           </div>
 
           <div className="rounded-2xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900">
@@ -495,19 +696,104 @@ export function SettingsPage({
 
           <div className="rounded-2xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900">
             <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
-              Account Data Export
+              Account Data Backup &amp; Restore
             </h2>
             <p className="mt-1 text-xs text-slate-500">
-              Download your full transaction history, budgets, and savings goals in JSON format.
+              Export or restore your transaction history, budgets, and savings goals in JSON format.
             </p>
-            <button
-              type="button"
-              onClick={handleExportFullJson}
-              className="mt-3 inline-flex items-center gap-2 rounded-lg border border-slate-200 px-4 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-100 dark:hover:bg-slate-800"
-            >
-              <Download className="h-4 w-4 text-emerald-600" />
-              Download Full JSON Backup
-            </button>
+            <div className="mt-3 flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={handleExportFullJson}
+                className="inline-flex items-center gap-2 rounded-lg border border-slate-200 px-3.5 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-100 dark:hover:bg-slate-800"
+              >
+                <Download className="h-4 w-4 text-emerald-600" />
+                Download Backup
+              </button>
+              <button
+                type="button"
+                onClick={() => importInputRef.current?.click()}
+                className="inline-flex items-center gap-2 rounded-lg border border-slate-200 px-3.5 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-100 dark:hover:bg-slate-800"
+              >
+                <Upload className="h-4 w-4 text-teal-600" />
+                Restore Backup
+              </button>
+              <input
+                ref={importInputRef}
+                type="file"
+                accept="application/json,.json"
+                onChange={handleImportJson}
+                className="hidden"
+              />
+            </div>
+          </div>
+
+          <div className="rounded-2xl border border-red-200/80 bg-red-50/40 p-6 dark:border-red-900/50 dark:bg-red-950/20">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="h-4 w-4 text-red-600 dark:text-red-400" />
+                <h2 className="font-display text-base font-bold text-red-700 dark:text-red-300">
+                  Delete Whole Account
+                </h2>
+              </div>
+              {!deleteOpen && (
+                <button
+                  type="button"
+                  onClick={() => setDeleteOpen(true)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-red-300 bg-white px-3 py-1.5 text-xs font-semibold text-red-600 hover:bg-red-50 dark:border-red-800 dark:bg-slate-900 dark:text-red-400 dark:hover:bg-red-950/40"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  Delete Account
+                </button>
+              )}
+            </div>
+            <p className="mt-1.5 text-xs text-slate-600 dark:text-slate-400">
+              Permanently erase your account, profile, transactions, budgets, goals, and settings. This cannot be undone.
+            </p>
+
+            {deleteOpen && (
+              <form onSubmit={handleDeleteWholeAccount} className="mt-4 space-y-2.5 border-t border-red-200/70 pt-3 dark:border-red-900/40">
+                {isServerAccount && (
+                  <input
+                    type="password"
+                    required
+                    placeholder="Enter current password"
+                    value={deletePassword}
+                    onChange={(e) => setDeletePassword(e.target.value)}
+                    className="w-full rounded-lg border border-red-200 bg-white px-3 py-1.5 text-xs dark:border-red-800 dark:bg-slate-900"
+                  />
+                )}
+                <input
+                  type="text"
+                  required
+                  placeholder='Type "DELETE" to confirm'
+                  value={deleteConfirmText}
+                  onChange={(e) => setDeleteConfirmText(e.target.value)}
+                  className="w-full rounded-lg border border-red-200 bg-white px-3 py-1.5 text-xs dark:border-red-800 dark:bg-slate-900"
+                />
+                <div className="flex items-center gap-2">
+                  <button
+                    type="submit"
+                    disabled={deletingAccount}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-red-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-red-700 disabled:opacity-60"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    <span>{deletingAccount ? 'Deleting...' : 'Permanently Delete'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDeleteOpen(false);
+                      setDeletePassword('');
+                      setDeleteConfirmText('');
+                    }}
+                    className="rounded-lg px-3 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </form>
+            )}
           </div>
         </div>
       </div>

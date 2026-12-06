@@ -24,12 +24,15 @@ export type DatePeriod =
 export interface UserProfile {
   id: string;
   name: string;
+  username?: string;
   email: string;
   openingBalance: number;
   currency: 'INR' | 'USD' | 'EUR' | 'GBP';
   date_format: string;
   theme: 'light' | 'dark';
   dailyLimit: number;
+  authProvider?: 'password' | 'google' | 'demo';
+  hasRecoveryPin?: boolean;
 }
 
 export interface NotificationSettings {

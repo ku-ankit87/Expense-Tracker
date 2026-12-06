@@ -31,7 +31,7 @@ import { AnimatePresence, MotionConfig, motion } from 'motion/react';
 import { AuthScreen } from './components/AuthScreen';
 import { InteractiveBackground } from './components/InteractiveBackground';
 import { TransactionModal } from './components/TransactionModal';
-import { apiFetch } from './lib/api';
+import { apiFetch, getAuthMode, setAuthMode, setAuthToken } from './lib/api';
 import { auth } from './lib/firebase';
 import {
   clearStoreCache,
@@ -134,11 +134,34 @@ export default function App() {
     const unsubscribe = onAuthStateChanged(auth, async (fbUser) => {
       try {
         if (fbUser) {
+          setAuthMode('firebase');
           deactivateDemoMode();
           const ws = await ensureFirebaseUserWorkspace(fbUser);
           setUser(ws.user);
           setNotifSettings(ws.notificationSettings);
-        } else if (isDemoModeActive()) {
+          return;
+        }
+
+        if (getAuthMode() === 'server') {
+          return;
+        }
+
+        // Check persistent server session cookie (survives browser close/reopen)
+        try {
+          setAuthMode('server');
+          const res = await apiFetch<{
+            user: UserProfile;
+            notificationSettings: NotificationSettings;
+          }>('/api/auth/me');
+          setUser(res.user);
+          setNotifSettings(res.notificationSettings);
+          return;
+        } catch {
+          // No active server session cookie
+        }
+
+        if (isDemoModeActive()) {
+          setAuthMode('demo');
           const res = await apiFetch<{
             user: UserProfile;
             notificationSettings: NotificationSettings;
@@ -146,11 +169,13 @@ export default function App() {
           setUser(res.user);
           setNotifSettings(res.notificationSettings);
         } else {
+          setAuthMode(null);
           clearStoreCache();
           setUser(null);
         }
       } catch (err) {
         console.error('Auth restore error:', err);
+        setAuthMode(null);
         setUser(null);
       } finally {
         setBooting(false);
@@ -229,6 +254,11 @@ export default function App() {
   };
 
   const handleLogout = async () => {
+    if (getAuthMode() === 'server') {
+      await apiFetch('/api/auth/logout', { method: 'POST' }).catch(() => {});
+    }
+    setAuthToken(null);
+    setAuthMode(null);
     deactivateDemoMode();
     clearStoreCache();
     if (auth.currentUser) {
@@ -514,7 +544,7 @@ export default function App() {
                 <div className="absolute right-0 mt-2 w-52 rounded-xl border border-slate-200 bg-white p-1.5 shadow-lg dark:border-slate-700 dark:bg-slate-900">
                   <div className="border-b border-slate-100 px-3 py-2 text-xs dark:border-slate-800">
                     <div className="font-bold text-slate-900 dark:text-white truncate">
-                      {user.name}
+                      {user.username ? `@${user.username}` : user.name}
                     </div>
                     <div className="truncate text-[11px] text-slate-400">{user.email}</div>
                   </div>
@@ -674,6 +704,22 @@ export default function App() {
               onProfileUpdated={setUser}
               onNotifSettingsUpdated={setNotifSettings}
               onDataChanged={triggerRefresh}
+              onAccountDeleted={() => {
+                setAuthToken(null);
+                setAuthMode(null);
+                deactivateDemoMode();
+                clearStoreCache();
+                setProfileMenuOpen(false);
+                setAccountModalOpen(false);
+                setUser(null);
+                setDashboard(null);
+                setAnalytics(null);
+                setCategories([]);
+                setPaymentMethods([]);
+                setNotifications([]);
+                setSection('dashboard');
+                showToast('Account and all data permanently deleted.');
+              }}
               onToast={showToast}
             />
           )}

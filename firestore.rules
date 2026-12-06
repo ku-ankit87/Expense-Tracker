@@ -60,13 +60,14 @@ service cloud.firestore {
           'notifyGoalProgress', 'seededDefaults', 'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
-          'uid', 'name', 'email', 'openingBalance', 'currency', 'dateFormat',
+          'uid', 'name', 'username', 'email', 'openingBalance', 'currency', 'dateFormat',
           'theme', 'dailyLimit', 'notifyBudget80', 'notifyBudgetExceeded',
           'notifyUpcomingBills', 'notifyDailyLimit', 'notifyUnusualSpend',
           'notifyGoalProgress', 'seededDefaults', 'createdAt', 'updatedAt'
         ])
         && data.uid is string && isValidId(data.uid) && data.uid == userId && data.uid == request.auth.uid
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 100
+        && (!('username' in data) || data.username == null || (data.username is string && data.username.size() >= 3 && data.username.size() <= 30 && data.username.matches('^[a-z0-9._-]+$')))
         && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
         && data.openingBalance is number && data.openingBalance >= 0 && data.openingBalance <= 100000000
         && data.currency in ['INR', 'USD', 'EUR', 'GBP']
@@ -253,12 +254,12 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'openingBalance', 'currency', 'dateFormat', 'theme', 'dailyLimit', 'updatedAt'])
+          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'username', 'openingBalance', 'currency', 'dateFormat', 'theme', 'dailyLimit', 'updatedAt'])
           || incoming().diff(existing()).affectedKeys().hasOnly(['notifyBudget80', 'notifyBudgetExceeded', 'notifyUpcomingBills', 'notifyDailyLimit', 'notifyUnusualSpend', 'notifyGoalProgress', 'updatedAt'])
           || incoming().diff(existing()).affectedKeys().hasOnly(['seededDefaults', 'updatedAt'])
           || incoming().diff(existing()).affectedKeys().hasOnly(['theme', 'updatedAt'])
         );
-      allow delete: if false;
+      allow delete: if isOwner(userId) && isValidId(userId) && existing().uid == request.auth.uid;
 
       match /categories/{categoryId} {
         allow get: if isOwner(userId) && isValidId(categoryId) && existing().userId == request.auth.uid;

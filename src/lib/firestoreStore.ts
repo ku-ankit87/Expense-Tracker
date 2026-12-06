@@ -1,4 +1,4 @@
-import type { User as FirebaseUser } from 'firebase/auth';
+import { reauthenticateWithPopup, signOut, type User as FirebaseUser } from 'firebase/auth';
 import {
   collection,
   deleteDoc,
@@ -13,7 +13,7 @@ import {
   writeBatch,
   type Timestamp,
 } from 'firebase/firestore';
-import { auth, db, handleFirestoreError, OperationType } from './firebase';
+import { auth, db, googleProvider, handleFirestoreError, OperationType } from './firebase';
 import {
   advanceRecurringDate,
   computeAnalyticsData,
@@ -290,6 +290,7 @@ export async function ensureFirebaseUserWorkspace(
       user: {
         id: uid,
         name: String(userData.name || 'PennyWise User'),
+        username: typeof userData.username === 'string' && userData.username ? userData.username : undefined,
         email: String(userData.email || firebaseUser.email || ''),
         openingBalance: Number(userData.openingBalance || 0),
         currency: (['INR', 'USD', 'EUR', 'GBP'].includes(String(userData.currency))
@@ -577,13 +578,21 @@ export async function handleWorkspaceApiRequest<T = unknown>(
   }
 
   if (pathname === '/api/profile' && method === 'PATCH') {
-    const { name, openingBalance, currency, dateFormat, theme, dailyLimit } = body;
+    const { name, username, openingBalance, currency, dateFormat, theme, dailyLimit } = body;
     const updates: Record<string, unknown> = {};
 
     if (typeof name === 'string' && name.trim().length >= 2) {
       const cleanName = name.trim().slice(0, 100);
       state.user.name = cleanName;
       updates.name = cleanName;
+    }
+    if (typeof username === 'string' && username.trim()) {
+      const cleanUsername = username.trim().toLowerCase();
+      if (!/^[a-z0-9._-]{3,30}$/.test(cleanUsername)) {
+        throw new Error('Username must be 3–30 characters using letters, numbers, ., _, or -.');
+      }
+      state.user.username = cleanUsername;
+      updates.username = cleanUsername;
     }
     if (openingBalance !== undefined) {
       const ob = parseNonNegNum(openingBalance);
@@ -1928,6 +1937,258 @@ export async function handleWorkspaceApiRequest<T = unknown>(
         target_date: g.target_date,
       })),
     } as T;
+  }
+
+  if (pathname === '/api/import/full' && method === 'POST') {
+    const { transactions, budgets, goals } = body;
+    if (!Array.isArray(transactions) && !Array.isArray(budgets) && !Array.isArray(goals)) {
+      throw new Error('Invalid backup file.');
+    }
+
+    let importedCount = 0;
+    const ensureCat = async (catName: string, type: 'expense' | 'income'): Promise<string> => {
+      const clean = catName.trim().slice(0, 60) || 'Other';
+      const existing = state.categories.find(
+        (c) => c.type === type && c.name.toLowerCase() === clean.toLowerCase()
+      );
+      if (existing) return existing.id;
+      const id = makeDocId('cat');
+      if (uid) {
+        await setDoc(doc(db, 'users', uid, 'categories', id), {
+          userId: uid,
+          name: clean,
+          type,
+          icon: 'tag',
+          color: '#059669',
+          isDefault: false,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      state.categories.push({
+        id,
+        name: clean,
+        type,
+        icon: 'tag',
+        color: '#059669',
+        is_default: 0,
+      });
+      return id;
+    };
+
+    const ensurePm = async (pmName: string): Promise<string> => {
+      const clean = pmName.trim().slice(0, 60) || 'Cash';
+      const existing = state.paymentMethods.find((p) => p.name.toLowerCase() === clean.toLowerCase());
+      if (existing) return existing.id;
+      const id = makeDocId('pm');
+      if (uid) {
+        await setDoc(doc(db, 'users', uid, 'paymentMethods', id), {
+          userId: uid,
+          name: clean,
+          icon: 'wallet',
+          isDefault: false,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      state.paymentMethods.push({ id, name: clean, icon: 'wallet', is_default: 0 });
+      return id;
+    };
+
+    if (Array.isArray(transactions)) {
+      for (const raw of transactions.slice(0, 300)) {
+        if (!raw || typeof raw !== 'object') continue;
+        const item = raw as Record<string, unknown>;
+        const txType = item.type === 'income' ? 'income' : 'expense';
+        const title = typeof item.title === 'string' ? item.title.trim().slice(0, 160) : '';
+        const amount = parsePositiveNum(item.amount);
+        if (!title || amount === null || !isIsoDateStr(item.tx_date)) continue;
+        const catId = await ensureCat(typeof item.category === 'string' ? item.category : 'Other', txType);
+        const pmId = await ensurePm(typeof item.payment_method === 'string' ? item.payment_method : 'Cash');
+        const id = makeDocId('tx');
+        const txTime = typeof item.tx_time === 'string' && item.tx_time ? item.tx_time.slice(0, 10) : null;
+        const notes = typeof item.notes === 'string' ? item.notes.trim().slice(0, 500) : '';
+        if (uid) {
+          await setDoc(doc(db, 'users', uid, 'transactions', id), {
+            userId: uid,
+            type: txType,
+            title,
+            amount,
+            txDate: item.tx_date,
+            txTime,
+            categoryId: catId,
+            paymentMethodId: pmId,
+            notes,
+            isRefund: false,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+        state.transactions.push({
+          id,
+          type: txType,
+          title,
+          amount,
+          tx_date: item.tx_date,
+          tx_time: txTime,
+          category_id: catId,
+          payment_method_id: pmId,
+          notes,
+          is_refund: 0,
+          created_at: new Date().toISOString(),
+        });
+        importedCount += 1;
+      }
+    }
+
+    if (Array.isArray(budgets)) {
+      for (const raw of budgets.slice(0, 30)) {
+        if (!raw || typeof raw !== 'object') continue;
+        const b = raw as Record<string, unknown>;
+        if (!['monthly', 'weekly', 'daily'].includes(String(b.period_type))) continue;
+        const amount = parseNonNegNum(b.amount);
+        if (amount === null) continue;
+        const periodType = b.period_type as 'monthly' | 'weekly' | 'daily';
+        const existing = state.budgets.find((item) => item.period_type === periodType && !item.category_id);
+        if (existing) {
+          if (uid) {
+            await updateDoc(doc(db, 'users', uid, 'budgets', existing.id), {
+              amount,
+              alertThresholdPct: existing.alert_threshold_pct,
+              updatedAt: serverTimestamp(),
+            });
+          }
+          existing.amount = amount;
+        } else {
+          const id = periodType === 'monthly' ? 'budget_monthly' : makeDocId('budget');
+          if (uid) {
+            await setDoc(doc(db, 'users', uid, 'budgets', id), {
+              userId: uid,
+              periodType,
+              categoryId: null,
+              amount,
+              alertThresholdPct: 80,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          }
+          state.budgets.push({
+            id,
+            period_type: periodType,
+            category_id: null,
+            amount,
+            alert_threshold_pct: 80,
+          });
+        }
+      }
+    }
+
+    if (Array.isArray(goals)) {
+      for (const raw of goals.slice(0, 50)) {
+        if (!raw || typeof raw !== 'object') continue;
+        const g = raw as Record<string, unknown>;
+        const gName = typeof g.name === 'string' ? g.name.trim().slice(0, 120) : '';
+        const target = parsePositiveNum(g.target);
+        const saved = parseNonNegNum(g.saved ?? 0);
+        if (!gName || target === null || saved === null) continue;
+        const id = makeDocId('goal');
+        const targetDate = isIsoDateStr(g.target_date) ? g.target_date : null;
+        if (uid) {
+          await setDoc(doc(db, 'users', uid, 'savingsGoals', id), {
+            userId: uid,
+            name: gName,
+            target,
+            saved,
+            targetDate,
+            description: '',
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+        state.savingsGoals.push({
+          id,
+          name: gName,
+          target,
+          saved,
+          target_date: targetDate,
+          description: '',
+          created_at: new Date().toISOString(),
+        });
+        importedCount += 1;
+      }
+    }
+
+    persistDemo();
+    return { ok: true, importedCount } as T;
+  }
+
+  if (pathname === '/api/account/delete' && method === 'POST') {
+    if (fbUser && uid) {
+      const subcollections = [
+        'transactions',
+        'recurringTransactions',
+        'savingsHistory',
+        'savingsGoals',
+        'budgets',
+        'challenges',
+        'assets',
+        'liabilities',
+        'notifications',
+        'categories',
+        'paymentMethods',
+      ];
+
+      for (const sub of subcollections) {
+        const snap = await getDocs(collection(db, 'users', uid, sub));
+        const docs = snap.docs;
+        for (let i = 0; i < docs.length; i += 400) {
+          const chunk = docs.slice(i, i + 400);
+          const batch = writeBatch(db);
+          for (const d of chunk) {
+            batch.delete(d.ref);
+          }
+          try {
+            await batch.commit();
+          } catch (err) {
+            handleFirestoreError(err, OperationType.DELETE, `users/${uid}/${sub}`);
+          }
+        }
+      }
+
+      try {
+        await deleteDoc(doc(db, 'users', uid));
+      } catch (err) {
+        handleFirestoreError(err, OperationType.DELETE, `users/${uid}`);
+      }
+
+      try {
+        await fbUser.delete();
+      } catch (err) {
+        const code = (err as { code?: string })?.code || '';
+        if (code === 'auth/requires-recent-login') {
+          try {
+            await reauthenticateWithPopup(fbUser, googleProvider);
+            await fbUser.delete();
+          } catch {
+            await signOut(auth).catch(() => {});
+          }
+        } else {
+          await signOut(auth).catch(() => {});
+        }
+      }
+
+      clearStoreCache();
+      return { ok: true, message: 'Google account workspace permanently deleted.' } as T;
+    }
+
+    try {
+      window.localStorage.removeItem(DEMO_STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+    deactivateDemoMode();
+    clearStoreCache();
+    return { ok: true, message: 'Demo workspace permanently deleted.' } as T;
   }
 
   throw new Error(`Unsupported workspace operation: ${method} ${pathname}`);

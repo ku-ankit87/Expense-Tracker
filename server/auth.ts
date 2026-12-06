@@ -2,22 +2,49 @@ import crypto from 'crypto';
 import type { NextFunction, Request, Response } from 'express';
 import { db } from './db';
 
-const SESSION_DAYS = 7;
+const SESSION_DAYS = 30;
 
 export interface AuthUser {
   id: number;
   name: string;
+  username: string | null;
   email: string;
   opening_balance_paise: number;
   currency: string;
   date_format: string;
   theme: 'light' | 'dark';
   daily_limit_paise: number;
+  has_recovery_pin: boolean;
 }
 
 export interface AuthedRequest extends Request {
   user?: AuthUser;
   authTokenHash?: string;
+}
+
+const attemptBuckets = new Map<string, { count: number; resetAt: number }>();
+
+export function checkAuthRateLimit(key: string, maxAttempts = 8, windowMs = 15 * 60 * 1000): boolean {
+  const now = Date.now();
+  const entry = attemptBuckets.get(key);
+  if (!entry || entry.resetAt <= now) {
+    return true;
+  }
+  return entry.count < maxAttempts;
+}
+
+export function recordAuthFailure(key: string, windowMs = 15 * 60 * 1000): void {
+  const now = Date.now();
+  const entry = attemptBuckets.get(key);
+  if (!entry || entry.resetAt <= now) {
+    attemptBuckets.set(key, { count: 1, resetAt: now + windowMs });
+    return;
+  }
+  entry.count += 1;
+}
+
+export function clearAuthFailures(key: string): void {
+  attemptBuckets.delete(key);
 }
 
 function hashToken(rawToken: string): string {
@@ -49,7 +76,7 @@ export function revokeAllUserSessions(userId: number): void {
 export function createPasswordResetToken(userId: number): string {
   const rawToken = crypto.randomBytes(24).toString('hex');
   const tokenHash = hashToken(rawToken);
-  const expiresAt = new Date(Date.now() + 30 * 60 * 1000).toISOString();
+  const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
   db.prepare(
     `INSERT INTO password_resets (user_id, token_hash, expires_at, used) VALUES (?, ?, ?, 0)`
   ).run(userId, tokenHash, expiresAt);
@@ -141,13 +168,18 @@ export function requireAuth(req: AuthedRequest, res: Response, next: NextFunctio
   const tokenHash = hashToken(rawToken);
   const session = db
     .prepare(
-      `SELECT s.user_id, s.expires_at, u.id, u.name, u.email, u.opening_balance_paise, u.currency, u.date_format, u.theme, u.daily_limit_paise
+      `SELECT s.user_id, s.expires_at, u.id, u.name, u.username, u.email, u.opening_balance_paise, u.currency, u.date_format, u.theme, u.daily_limit_paise,
+              CASE WHEN u.recovery_pin_hash IS NOT NULL THEN 1 ELSE 0 END AS has_pin
        FROM sessions s
        JOIN users u ON u.id = s.user_id
        WHERE s.token_hash = ?`
     )
     .get(tokenHash) as
-    | (AuthUser & { user_id: number; expires_at: string })
+    | (Omit<AuthUser, 'has_recovery_pin'> & {
+        user_id: number;
+        expires_at: string;
+        has_pin: number;
+      })
     | undefined;
 
   if (!session || new Date(session.expires_at).getTime() < Date.now()) {
@@ -161,12 +193,14 @@ export function requireAuth(req: AuthedRequest, res: Response, next: NextFunctio
   req.user = {
     id: session.id,
     name: session.name,
+    username: session.username ?? null,
     email: session.email,
     opening_balance_paise: session.opening_balance_paise,
     currency: session.currency,
     date_format: session.date_format,
     theme: session.theme,
     daily_limit_paise: session.daily_limit_paise,
+    has_recovery_pin: Boolean(session.has_pin),
   };
   req.authTokenHash = tokenHash;
   next();

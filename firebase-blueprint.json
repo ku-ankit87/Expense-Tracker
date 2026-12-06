@@ -16,6 +16,12 @@
           "minLength": 1,
           "maxLength": 100
         },
+        "username": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 30,
+          "pattern": "^[a-z0-9._-]+$"
+        },
         "email": {
           "type": "string",
           "format": "email",

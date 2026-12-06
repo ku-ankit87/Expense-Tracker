@@ -4,10 +4,13 @@ import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
 import 'dotenv/config';
 import {
+  checkAuthRateLimit,
+  clearAuthFailures,
   clearSessionCookie,
   consumePasswordResetToken,
   createPasswordResetToken,
   createSession,
+  recordAuthFailure,
   requireAuth,
   revokeAllUserSessions,
   revokeSession,
@@ -15,6 +18,7 @@ import {
   type AuthedRequest,
 } from './server/auth';
 import {
+  closeDatabase,
   db,
   ensureDemoAccount,
   hashPassword,
@@ -62,12 +66,32 @@ function isValidIsoDate(val: unknown): val is string {
   return typeof val === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(val);
 }
 
+function formatServerUser(row: Record<string, unknown>) {
+  return {
+    id: String(row.id),
+    name: String(row.name || ''),
+    username: typeof row.username === 'string' && row.username ? row.username : undefined,
+    email: String(row.email || ''),
+    openingBalance: paiseToRupees(Number(row.opening_balance_paise || 0)),
+    currency: String(row.currency || 'INR'),
+    date_format: String(row.date_format || 'DD/MM/YYYY'),
+    theme: row.theme === 'dark' ? 'dark' : 'light',
+    dailyLimit: paiseToRupees(Number(row.daily_limit_paise || 150000)),
+    authProvider: 'password' as const,
+    hasRecoveryPin: Boolean(row.has_recovery_pin ?? row.has_pin),
+  };
+}
+
 // ---------------- AUTH ROUTES ----------------
 
 app.post('/api/auth/register', (req, res) => {
-  const { name, email, password, openingBalance, monthlyBudget } = req.body ?? {};
-  if (typeof name !== 'string' || name.trim().length < 2) {
-    res.status(400).json({ error: 'Name must be at least 2 characters.' });
+  const { name, username, email, password, recoveryPin, openingBalance, monthlyBudget } =
+    req.body ?? {};
+  const cleanUsername = typeof username === 'string' ? username.trim().toLowerCase() : '';
+  if (!/^[a-z0-9._-]{3,30}$/.test(cleanUsername)) {
+    res.status(400).json({
+      error: 'Username must be 3–30 characters using letters, numbers, ., _, or -.',
+    });
     return;
   }
   if (typeof email !== 'string' || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
@@ -78,6 +102,14 @@ app.post('/api/auth/register', (req, res) => {
     res.status(400).json({ error: 'Password must be at least 8 characters.' });
     return;
   }
+  const cleanPin = typeof recoveryPin === 'string' ? recoveryPin.trim() : '';
+  if (!/^\d{4,6}$/.test(cleanPin)) {
+    res.status(400).json({ error: 'Recovery PIN must be 4 to 6 digits.' });
+    return;
+  }
+
+  const cleanName =
+    typeof name === 'string' && name.trim().length >= 2 ? name.trim().slice(0, 80) : cleanUsername;
 
   const opening = parseNonNegativeRupees(openingBalance ?? 0);
   if (opening === null) {
@@ -95,18 +127,33 @@ app.post('/api/auth/register', (req, res) => {
   }
 
   const normalizedEmail = email.trim().toLowerCase();
-  const existing = db.prepare(`SELECT id FROM users WHERE email = ?`).get(normalizedEmail);
-  if (existing) {
+  const existingEmail = db.prepare(`SELECT id FROM users WHERE email = ?`).get(normalizedEmail);
+  if (existingEmail) {
     res.status(409).json({ error: 'An account with this email already exists.' });
+    return;
+  }
+  const existingUsername = db
+    .prepare(`SELECT id FROM users WHERE username = ?`)
+    .get(cleanUsername);
+  if (existingUsername) {
+    res.status(409).json({ error: 'This username is already taken.' });
     return;
   }
 
   const userId = db.transaction(() => {
     const info = db
       .prepare(
-        `INSERT INTO users (name, email, password_hash, opening_balance_paise) VALUES (?, ?, ?, ?)`
+        `INSERT INTO users (name, username, email, password_hash, recovery_pin_hash, opening_balance_paise)
+         VALUES (?, ?, ?, ?, ?, ?)`
       )
-      .run(name.trim(), normalizedEmail, hashPassword(password), rupeesToPaise(opening));
+      .run(
+        cleanName,
+        cleanUsername,
+        normalizedEmail,
+        hashPassword(password),
+        hashPassword(cleanPin),
+        rupeesToPaise(opening)
+      );
     const uid = Number(info.lastInsertRowid);
     seedUserDefaults(uid, rupeesToPaise(initialBudget));
     return uid;
@@ -114,7 +161,9 @@ app.post('/api/auth/register', (req, res) => {
 
   const user = db
     .prepare(
-      `SELECT id, name, email, opening_balance_paise, currency, date_format, theme, daily_limit_paise FROM users WHERE id = ?`
+      `SELECT id, name, username, email, opening_balance_paise, currency, date_format, theme, daily_limit_paise,
+              CASE WHEN recovery_pin_hash IS NOT NULL THEN 1 ELSE 0 END AS has_pin
+       FROM users WHERE id = ?`
     )
     .get(userId) as Record<string, unknown>;
 
@@ -122,45 +171,48 @@ app.post('/api/auth/register', (req, res) => {
   setSessionCookie(res, token);
   res.status(201).json({
     token,
-    user: {
-      ...user,
-      openingBalance: paiseToRupees(Number(user.opening_balance_paise)),
-      dailyLimit: paiseToRupees(Number(user.daily_limit_paise)),
-    },
+    user: formatServerUser(user),
   });
 });
 
 app.post('/api/auth/login', (req, res) => {
-  const { email, password } = req.body ?? {};
-  if (typeof email !== 'string' || typeof password !== 'string') {
-    res.status(400).json({ error: 'Email and password are required.' });
+  const { identifier, email, password } = req.body ?? {};
+  const rawLogin = typeof identifier === 'string' ? identifier : email;
+  if (typeof rawLogin !== 'string' || !rawLogin.trim() || typeof password !== 'string') {
+    res.status(400).json({ error: 'Email/username and password are required.' });
+    return;
+  }
+
+  const cleanLogin = rawLogin.trim().toLowerCase();
+  const rateKey = `login:${req.ip || 'unknown'}:${cleanLogin}`;
+  if (!checkAuthRateLimit(rateKey, 10)) {
+    res.status(429).json({ error: 'Too many sign-in attempts. Please wait 15 minutes.' });
     return;
   }
 
   const row = db
     .prepare(
-      `SELECT id, name, email, password_hash, opening_balance_paise, currency, date_format, theme, daily_limit_paise
-       FROM users WHERE email = ?`
+      `SELECT id, name, username, email, password_hash, opening_balance_paise, currency, date_format, theme, daily_limit_paise,
+              CASE WHEN recovery_pin_hash IS NOT NULL THEN 1 ELSE 0 END AS has_pin
+       FROM users WHERE email = ? OR username = ?`
     )
-    .get(email.trim().toLowerCase()) as
+    .get(cleanLogin, cleanLogin) as
     | (Record<string, unknown> & { id: number; password_hash: string })
     | undefined;
 
   if (!row || !verifyPassword(password, row.password_hash)) {
-    res.status(401).json({ error: 'Invalid email or password.' });
+    recordAuthFailure(rateKey);
+    res.status(401).json({ error: 'Invalid email/username or password.' });
     return;
   }
 
+  clearAuthFailures(rateKey);
   const { token } = createSession(row.id);
   setSessionCookie(res, token);
   const { password_hash: _ph, ...safeUser } = row;
   res.json({
     token,
-    user: {
-      ...safeUser,
-      openingBalance: paiseToRupees(Number(safeUser.opening_balance_paise)),
-      dailyLimit: paiseToRupees(Number(safeUser.daily_limit_paise)),
-    },
+    user: formatServerUser(safeUser),
   });
 });
 
@@ -168,7 +220,9 @@ app.post('/api/auth/demo', (_req, res) => {
   const userId = ensureDemoAccount();
   const user = db
     .prepare(
-      `SELECT id, name, email, opening_balance_paise, currency, date_format, theme, daily_limit_paise FROM users WHERE id = ?`
+      `SELECT id, name, username, email, opening_balance_paise, currency, date_format, theme, daily_limit_paise,
+              CASE WHEN recovery_pin_hash IS NOT NULL THEN 1 ELSE 0 END AS has_pin
+       FROM users WHERE id = ?`
     )
     .get(userId) as Record<string, unknown>;
 
@@ -176,11 +230,7 @@ app.post('/api/auth/demo', (_req, res) => {
   setSessionCookie(res, token);
   res.json({
     token,
-    user: {
-      ...user,
-      openingBalance: paiseToRupees(Number(user.opening_balance_paise)),
-      dailyLimit: paiseToRupees(Number(user.daily_limit_paise)),
-    },
+    user: formatServerUser(user),
   });
 });
 
@@ -193,27 +243,48 @@ app.post('/api/auth/logout', requireAuth, (req: AuthedRequest, res) => {
 });
 
 app.post('/api/auth/forgot-password', (req, res) => {
-  const { email } = req.body ?? {};
-  if (typeof email !== 'string' || !email.trim()) {
-    res.status(400).json({ error: 'Email is required.' });
+  const { identifier, email, recoveryPin } = req.body ?? {};
+  const rawLogin = typeof identifier === 'string' ? identifier : email;
+  if (typeof rawLogin !== 'string' || !rawLogin.trim()) {
+    res.status(400).json({ error: 'Email or username is required.' });
     return;
   }
-  const user = db
-    .prepare(`SELECT id FROM users WHERE email = ?`)
-    .get(email.trim().toLowerCase()) as { id: number } | undefined;
-
-  if (user) {
-    createPasswordResetToken(user.id);
+  const cleanPin = typeof recoveryPin === 'string' ? recoveryPin.trim() : '';
+  if (!/^\d{4,6}$/.test(cleanPin)) {
+    res.status(400).json({ error: 'Enter your 4 to 6 digit Recovery PIN.' });
+    return;
   }
+
+  const cleanLogin = rawLogin.trim().toLowerCase();
+  const rateKey = `forgot:${req.ip || 'unknown'}:${cleanLogin}`;
+  if (!checkAuthRateLimit(rateKey, 5)) {
+    res.status(429).json({ error: 'Too many recovery attempts. Please wait 15 minutes.' });
+    return;
+  }
+
+  const user = db
+    .prepare(`SELECT id, recovery_pin_hash FROM users WHERE email = ? OR username = ?`)
+    .get(cleanLogin, cleanLogin) as { id: number; recovery_pin_hash: string | null } | undefined;
+
+  if (!user || !user.recovery_pin_hash || !verifyPassword(cleanPin, user.recovery_pin_hash)) {
+    recordAuthFailure(rateKey);
+    res.status(401).json({ error: 'Account or Recovery PIN does not match.' });
+    return;
+  }
+
+  clearAuthFailures(rateKey);
+  const resetToken = createPasswordResetToken(user.id);
   res.json({
-    message: 'If an account matches that email, a password reset code has been issued.',
+    verified: true,
+    resetToken,
+    message: 'Recovery PIN verified. Set your new password.',
   });
 });
 
 app.post('/api/auth/reset-password', (req, res) => {
   const { token, newPassword } = req.body ?? {};
   if (typeof token !== 'string' || !token.trim()) {
-    res.status(400).json({ error: 'Reset code is required.' });
+    res.status(400).json({ error: 'Reset token is required.' });
     return;
   }
   if (typeof newPassword !== 'string' || newPassword.length < 8) {
@@ -222,7 +293,7 @@ app.post('/api/auth/reset-password', (req, res) => {
   }
   const userId = consumePasswordResetToken(token.trim());
   if (!userId) {
-    res.status(400).json({ error: 'Reset code is invalid or expired.' });
+    res.status(400).json({ error: 'Reset session expired or invalid. Verify your PIN again.' });
     return;
   }
   db.prepare(`UPDATE users SET password_hash = ?, updated_at = datetime('now') WHERE id = ?`).run(
@@ -230,7 +301,8 @@ app.post('/api/auth/reset-password', (req, res) => {
     userId
   );
   revokeAllUserSessions(userId);
-  res.json({ message: 'Password updated successfully. Please sign in.' });
+  clearSessionCookie(res);
+  res.json({ message: 'Password updated! Sign in with your new password.' });
 });
 
 app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
@@ -240,11 +312,7 @@ app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
     .get(user.id) as Record<string, unknown> | undefined;
 
   res.json({
-    user: {
-      ...user,
-      openingBalance: paiseToRupees(user.opening_balance_paise),
-      dailyLimit: paiseToRupees(user.daily_limit_paise),
-    },
+    user: formatServerUser(user as unknown as Record<string, unknown>),
     notificationSettings: settings ?? {
       notify_budget_80: 1,
       notify_budget_exceeded: 1,
@@ -260,14 +328,33 @@ app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
 
 app.patch('/api/profile', requireAuth, (req: AuthedRequest, res) => {
   const userId = req.user!.id;
-  const { name, openingBalance, currency, dateFormat, theme, dailyLimit } = req.body ?? {};
+  const { name, username, openingBalance, currency, dateFormat, theme, dailyLimit } =
+    req.body ?? {};
 
   const updates: string[] = [];
   const params: unknown[] = [];
 
   if (typeof name === 'string' && name.trim().length >= 2) {
     updates.push('name = ?');
-    params.push(name.trim());
+    params.push(name.trim().slice(0, 80));
+  }
+  if (typeof username === 'string' && username.trim()) {
+    const cleanUsername = username.trim().toLowerCase();
+    if (!/^[a-z0-9._-]{3,30}$/.test(cleanUsername)) {
+      res.status(400).json({
+        error: 'Username must be 3–30 characters using letters, numbers, ., _, or -.',
+      });
+      return;
+    }
+    const conflict = db
+      .prepare(`SELECT id FROM users WHERE LOWER(username) = LOWER(?) AND id != ?`)
+      .get(cleanUsername, userId);
+    if (conflict) {
+      res.status(409).json({ error: 'This username is already taken.' });
+      return;
+    }
+    updates.push('username = ?');
+    params.push(cleanUsername);
   }
   if (openingBalance !== undefined) {
     const ob = parseNonNegativeRupees(openingBalance);
@@ -312,16 +399,14 @@ app.patch('/api/profile', requireAuth, (req: AuthedRequest, res) => {
 
   const updated = db
     .prepare(
-      `SELECT id, name, email, opening_balance_paise, currency, date_format, theme, daily_limit_paise FROM users WHERE id = ?`
+      `SELECT id, name, username, email, opening_balance_paise, currency, date_format, theme, daily_limit_paise,
+              CASE WHEN recovery_pin_hash IS NOT NULL THEN 1 ELSE 0 END AS has_pin
+       FROM users WHERE id = ?`
     )
     .get(userId) as Record<string, unknown>;
 
   res.json({
-    user: {
-      ...updated,
-      openingBalance: paiseToRupees(Number(updated.opening_balance_paise)),
-      dailyLimit: paiseToRupees(Number(updated.daily_limit_paise)),
-    },
+    user: formatServerUser(updated),
   });
 });
 
@@ -348,6 +433,79 @@ app.post('/api/profile/change-password', requireAuth, (req: AuthedRequest, res) 
     userId
   );
   res.json({ message: 'Password updated successfully.' });
+});
+
+app.post('/api/profile/recovery-pin', requireAuth, (req: AuthedRequest, res) => {
+  const userId = req.user!.id;
+  const { currentPassword, recoveryPin } = req.body ?? {};
+  if (typeof currentPassword !== 'string' || !currentPassword) {
+    res.status(400).json({ error: 'Current password is required.' });
+    return;
+  }
+  const cleanPin = typeof recoveryPin === 'string' ? recoveryPin.trim() : '';
+  if (!/^\d{4,6}$/.test(cleanPin)) {
+    res.status(400).json({ error: 'Recovery PIN must be 4 to 6 digits.' });
+    return;
+  }
+  const row = db.prepare(`SELECT password_hash FROM users WHERE id = ?`).get(userId) as {
+    password_hash: string;
+  };
+  if (!verifyPassword(currentPassword, row.password_hash)) {
+    res.status(400).json({ error: 'Current password is incorrect.' });
+    return;
+  }
+  db.prepare(`UPDATE users SET recovery_pin_hash = ?, updated_at = datetime('now') WHERE id = ?`).run(
+    hashPassword(cleanPin),
+    userId
+  );
+  res.json({ message: 'Recovery PIN updated.' });
+});
+
+app.post('/api/account/delete', requireAuth, (req: AuthedRequest, res) => {
+  const userId = req.user!.id;
+  const { password } = req.body ?? {};
+
+  const row = db
+    .prepare(`SELECT email, password_hash FROM users WHERE id = ?`)
+    .get(userId) as { email: string; password_hash: string } | undefined;
+
+  if (!row) {
+    res.status(404).json({ error: 'Account not found.' });
+    return;
+  }
+
+  if (row.email === 'arjun.mehta@pennywise.app') {
+    res.status(400).json({ error: 'Built-in server demo user cannot be deleted.' });
+    return;
+  }
+
+  if (typeof password !== 'string' || !password || !verifyPassword(password, row.password_hash)) {
+    res.status(400).json({ error: 'Current password is incorrect.' });
+    return;
+  }
+
+  db.transaction(() => {
+    db.prepare(`DELETE FROM challenge_progress WHERE user_id = ?`).run(userId);
+    db.prepare(`DELETE FROM challenges WHERE user_id = ?`).run(userId);
+    db.prepare(`DELETE FROM savings_history WHERE user_id = ?`).run(userId);
+    db.prepare(`DELETE FROM savings_goals WHERE user_id = ?`).run(userId);
+    db.prepare(`DELETE FROM transactions WHERE user_id = ?`).run(userId);
+    db.prepare(`DELETE FROM recurring_transactions WHERE user_id = ?`).run(userId);
+    db.prepare(`DELETE FROM receipts WHERE user_id = ?`).run(userId);
+    db.prepare(`DELETE FROM budgets WHERE user_id = ?`).run(userId);
+    db.prepare(`DELETE FROM notifications WHERE user_id = ?`).run(userId);
+    db.prepare(`DELETE FROM assets WHERE user_id = ?`).run(userId);
+    db.prepare(`DELETE FROM liabilities WHERE user_id = ?`).run(userId);
+    db.prepare(`DELETE FROM categories WHERE user_id = ?`).run(userId);
+    db.prepare(`DELETE FROM payment_methods WHERE user_id = ?`).run(userId);
+    db.prepare(`DELETE FROM user_settings WHERE user_id = ?`).run(userId);
+    db.prepare(`DELETE FROM password_resets WHERE user_id = ?`).run(userId);
+    db.prepare(`DELETE FROM sessions WHERE user_id = ?`).run(userId);
+    db.prepare(`DELETE FROM users WHERE id = ?`).run(userId);
+  })();
+
+  clearSessionCookie(res);
+  res.json({ ok: true, message: 'Account and all data permanently deleted.' });
 });
 
 app.patch('/api/settings/notifications', requireAuth, (req: AuthedRequest, res) => {
@@ -1613,6 +1771,134 @@ app.get('/api/export/full', requireAuth, (req: AuthedRequest, res) => {
   res.json({ exportedAt: new Date().toISOString(), transactions, budgets, goals });
 });
 
+app.post('/api/import/full', requireAuth, (req: AuthedRequest, res) => {
+  const userId = req.user!.id;
+  const { transactions, budgets, goals } = req.body ?? {};
+  if (!Array.isArray(transactions) && !Array.isArray(budgets) && !Array.isArray(goals)) {
+    res.status(400).json({ error: 'Invalid backup file.' });
+    return;
+  }
+
+  let importedCount = 0;
+  db.transaction(() => {
+    const cats = db
+      .prepare(`SELECT id, name, type FROM categories WHERE user_id = ?`)
+      .all(userId) as Array<{ id: number; name: string; type: string }>;
+    const catMap = new Map<string, number>(
+      cats.map((c) => [`${c.type}:${c.name.toLowerCase()}`, c.id])
+    );
+
+    const pms = db
+      .prepare(`SELECT id, name FROM payment_methods WHERE user_id = ?`)
+      .all(userId) as Array<{ id: number; name: string }>;
+    const pmMap = new Map<string, number>(pms.map((p) => [p.name.toLowerCase(), p.id]));
+
+    const ensureCat = (name: string, type: 'expense' | 'income'): number => {
+      const clean = name.trim().slice(0, 60) || 'Other';
+      const key = `${type}:${clean.toLowerCase()}`;
+      const existing = catMap.get(key);
+      if (existing) return existing;
+      const info = db
+        .prepare(
+          `INSERT INTO categories (user_id, name, type, icon, color, is_default) VALUES (?, ?, ?, 'tag', '#059669', 0)`
+        )
+        .run(userId, clean, type);
+      const id = Number(info.lastInsertRowid);
+      catMap.set(key, id);
+      return id;
+    };
+
+    const ensurePm = (name: string): number => {
+      const clean = name.trim().slice(0, 60) || 'Cash';
+      const key = clean.toLowerCase();
+      const existing = pmMap.get(key);
+      if (existing) return existing;
+      const info = db
+        .prepare(
+          `INSERT INTO payment_methods (user_id, name, icon, is_default) VALUES (?, ?, 'wallet', 0)`
+        )
+        .run(userId, clean);
+      const id = Number(info.lastInsertRowid);
+      pmMap.set(key, id);
+      return id;
+    };
+
+    if (Array.isArray(transactions)) {
+      const insertTx = db.prepare(
+        `INSERT INTO transactions (user_id, type, title, amount_paise, tx_date, tx_time, category_id, payment_method_id, notes)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      for (const item of transactions.slice(0, 500)) {
+        if (!item || typeof item !== 'object') continue;
+        const txType = item.type === 'income' ? 'income' : 'expense';
+        const title = typeof item.title === 'string' ? item.title.trim().slice(0, 160) : '';
+        const amount = parsePositiveRupees(item.amount);
+        if (!title || amount === null || !isValidIsoDate(item.tx_date)) continue;
+        const catId = ensureCat(typeof item.category === 'string' ? item.category : 'Other', txType);
+        const pmId = ensurePm(typeof item.payment_method === 'string' ? item.payment_method : 'Cash');
+        insertTx.run(
+          userId,
+          txType,
+          title,
+          rupeesToPaise(amount),
+          item.tx_date,
+          typeof item.tx_time === 'string' && item.tx_time ? item.tx_time.slice(0, 10) : null,
+          catId,
+          pmId,
+          typeof item.notes === 'string' ? item.notes.trim().slice(0, 500) : ''
+        );
+        importedCount += 1;
+      }
+    }
+
+    if (Array.isArray(budgets)) {
+      for (const b of budgets.slice(0, 30)) {
+        if (!b || typeof b !== 'object') continue;
+        if (!['monthly', 'weekly', 'daily'].includes(String(b.period_type))) continue;
+        const amount = parseNonNegativeRupees(b.amount);
+        if (amount === null) continue;
+        const existing = db
+          .prepare(`SELECT id FROM budgets WHERE user_id = ? AND period_type = ? AND category_id IS NULL`)
+          .get(userId, b.period_type) as { id: number } | undefined;
+        if (existing) {
+          db.prepare(`UPDATE budgets SET amount_paise = ?, updated_at = datetime('now') WHERE id = ?`).run(
+            rupeesToPaise(amount),
+            existing.id
+          );
+        } else {
+          db.prepare(
+            `INSERT INTO budgets (user_id, period_type, category_id, amount_paise, alert_threshold_pct) VALUES (?, ?, NULL, ?, 80)`
+          ).run(userId, b.period_type, rupeesToPaise(amount));
+        }
+      }
+    }
+
+    if (Array.isArray(goals)) {
+      const insertGoal = db.prepare(
+        `INSERT INTO savings_goals (user_id, name, target_paise, saved_paise, target_date, description)
+         VALUES (?, ?, ?, ?, ?, '')`
+      );
+      for (const g of goals.slice(0, 50)) {
+        if (!g || typeof g !== 'object') continue;
+        const gName = typeof g.name === 'string' ? g.name.trim().slice(0, 120) : '';
+        const target = parsePositiveRupees(g.target);
+        const saved = parseNonNegativeRupees(g.saved ?? 0);
+        if (!gName || target === null || saved === null) continue;
+        insertGoal.run(
+          userId,
+          gName,
+          rupeesToPaise(target),
+          rupeesToPaise(saved),
+          isValidIsoDate(g.target_date) ? g.target_date : null
+        );
+        importedCount += 1;
+      }
+    }
+  })();
+
+  res.json({ ok: true, importedCount });
+});
+
 // ---------------- VITE / STATIC SERVING ----------------
 
 async function startServer() {
@@ -1631,9 +1917,16 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`PennyWise server running at http://0.0.0.0:${PORT}`);
   });
+
+  const handleShutdown = () => {
+    closeDatabase();
+    server.close(() => process.exit(0));
+  };
+  process.on('SIGINT', handleShutdown);
+  process.on('SIGTERM', handleShutdown);
 }
 
 startServer();
