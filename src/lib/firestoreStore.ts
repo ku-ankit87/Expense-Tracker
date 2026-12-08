@@ -6,11 +6,17 @@ import {
   getDoc,
   getDocs,
   limit,
+  onSnapshot,
   query,
   serverTimestamp,
   setDoc,
+  startAfter,
   updateDoc,
   writeBatch,
+  type DocumentData,
+  type Query,
+  type QueryDocumentSnapshot,
+  type QuerySnapshot,
   type Timestamp,
 } from 'firebase/firestore';
 import { auth, db, googleProvider, handleFirestoreError, OperationType } from './firebase';
@@ -35,19 +41,27 @@ import {
   type InsightsSnapshot,
   type WorkspaceState,
 } from './financeEngine';
+import {
+  deleteDemoWorkspaceFromIdb,
+  loadDemoWorkspaceFromIdb,
+  saveDemoWorkspaceToIdb,
+} from './localVault';
 import type { UserProfile } from '../types';
 
 const DEMO_ACTIVE_KEY = 'pennywise_demo_active';
-const DEMO_STORAGE_KEY = 'pennywise_demo_workspace_v1';
 
 let cachedUid: string | null = null;
 let cachedWorkspace: WorkspaceState | null = null;
 let loadPromise: Promise<WorkspaceState> | null = null;
+let demoStateCache: WorkspaceState | null = null;
+let demoLoadPromise: Promise<WorkspaceState> | null = null;
 
 export function clearStoreCache(): void {
   cachedUid = null;
   cachedWorkspace = null;
   loadPromise = null;
+  demoStateCache = null;
+  demoLoadPromise = null;
 }
 
 export function isDemoModeActive(): boolean {
@@ -58,9 +72,9 @@ export function isDemoModeActive(): boolean {
   }
 }
 
-export function activateDemoMode(): UserProfile {
+export async function activateDemoMode(): Promise<UserProfile> {
   window.localStorage.setItem(DEMO_ACTIVE_KEY, '1');
-  const state = loadDemoState();
+  const state = await loadDemoStateAsync();
   return state.user;
 }
 
@@ -72,29 +86,32 @@ export function deactivateDemoMode(): void {
   }
 }
 
-function loadDemoState(): WorkspaceState {
-  try {
-    const raw = window.localStorage.getItem(DEMO_STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as WorkspaceState;
-      if (parsed && parsed.user && Array.isArray(parsed.transactions)) {
-        return parsed;
-      }
+async function loadDemoStateAsync(): Promise<WorkspaceState> {
+  if (demoStateCache) return demoStateCache;
+  if (demoLoadPromise) return demoLoadPromise;
+
+  demoLoadPromise = (async () => {
+    const existing = await loadDemoWorkspaceFromIdb();
+    if (existing) {
+      demoStateCache = existing;
+      return existing;
     }
-  } catch {
-    // fallback to fresh seed
+    const seeded = createDemoSeedState();
+    await saveDemoWorkspaceToIdb(seeded);
+    demoStateCache = seeded;
+    return seeded;
+  })();
+
+  try {
+    return await demoLoadPromise;
+  } finally {
+    demoLoadPromise = null;
   }
-  const seeded = createDemoSeedState();
-  saveDemoState(seeded);
-  return seeded;
 }
 
-function saveDemoState(state: WorkspaceState): void {
-  try {
-    window.localStorage.setItem(DEMO_STORAGE_KEY, JSON.stringify(state));
-  } catch {
-    // ignore storage quota errors
-  }
+async function saveDemoStateAsync(state: WorkspaceState): Promise<void> {
+  demoStateCache = state;
+  await saveDemoWorkspaceToIdb(state);
 }
 
 function makeDocId(prefix: string): string {
@@ -128,14 +145,253 @@ function isIsoDateStr(val: unknown): val is string {
   return typeof val === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(val);
 }
 
+function parseValidPhotoUpload(
+  photoDataUrl: unknown,
+  photoFileName: unknown
+): { dataUrl: string; mimeType: 'image/jpeg' | 'image/png' | 'image/webp' | 'image/gif'; fileName: string } | null {
+  if (typeof photoDataUrl !== 'string' || !photoDataUrl.trim()) return null;
+  const trimmed = photoDataUrl.trim();
+  const match = trimmed.match(/^data:(image\/(?:jpeg|jpg|png|webp|gif));base64,([A-Za-z0-9+/=]+)$/i);
+  if (!match) {
+    throw new Error('Transaction photo must be a valid JPG, PNG, WEBP, or GIF image.');
+  }
+  const rawMime = match[1].toLowerCase();
+  const mimeType = (rawMime === 'image/jpg' ? 'image/jpeg' : rawMime) as
+    | 'image/jpeg'
+    | 'image/png'
+    | 'image/webp'
+    | 'image/gif';
+  const normalizedUrl = `data:${mimeType};base64,${match[2]}`;
+  if (normalizedUrl.length > 350000) {
+    throw new Error('Transaction photo is too large after compression. Please use a smaller image.');
+  }
+  const cleanName =
+    typeof photoFileName === 'string' && photoFileName.trim()
+      ? photoFileName.trim().split(/[\\/]/).pop()!.slice(0, 160)
+      : 'transaction-photo.jpg';
+  return {
+    dataUrl: normalizedUrl,
+    mimeType,
+    fileName: cleanName || 'transaction-photo.jpg',
+  };
+}
+
+function parseValidAvatarUpload(avatarDataUrl: unknown): string | null {
+  if (avatarDataUrl === null || avatarDataUrl === '') return null;
+  if (typeof avatarDataUrl !== 'string') {
+    throw new Error('Profile photo must be a valid JPG, PNG, WEBP, or GIF image.');
+  }
+  const trimmed = avatarDataUrl.trim();
+  const match = trimmed.match(/^data:(image\/(?:jpeg|jpg|png|webp|gif));base64,([A-Za-z0-9+/=]+)$/i);
+  if (!match) {
+    throw new Error('Profile photo must be a valid JPG, PNG, WEBP, or GIF image.');
+  }
+  const rawMime = match[1].toLowerCase();
+  const mimeType = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime;
+  const normalizedUrl = `data:${mimeType};base64,${match[2]}`;
+  if (normalizedUrl.length > 180000) {
+    throw new Error('Profile photo is too large after compression. Please choose a smaller image.');
+  }
+  return normalizedUrl;
+}
+
 async function fetchSubcollection(uid: string, subName: string) {
   const path = `users/${uid}/${subName}`;
+  const pageSize = 500;
+  const maxPages = 400;
+  const allDocs: Array<{ id: string; data: Record<string, unknown> }> = [];
+  let cursor: QueryDocumentSnapshot<DocumentData> | null = null;
+
   try {
-    const snap = await getDocs(query(collection(db, 'users', uid, subName), limit(500)));
-    return snap.docs.map((d) => ({ id: d.id, data: d.data() }));
+    for (let page = 0; page < maxPages; page += 1) {
+      const q: Query<DocumentData> = cursor
+        ? query(collection(db, 'users', uid, subName), startAfter(cursor), limit(pageSize))
+        : query(collection(db, 'users', uid, subName), limit(pageSize));
+      const snap: QuerySnapshot<DocumentData> = await getDocs(q);
+      for (const d of snap.docs) {
+        allDocs.push({ id: d.id, data: d.data() });
+      }
+      if (snap.docs.length < pageSize) {
+        break;
+      }
+      cursor = snap.docs[snap.docs.length - 1];
+    }
+    return allDocs;
   } catch (err) {
     return handleFirestoreError(err, OperationType.LIST, path);
   }
+}
+
+function mapUserFields(uid: string, userData: Record<string, unknown>, fallbackEmail: string) {
+  const user: UserProfile = {
+    id: uid,
+    name: String(userData.name || 'PennyWise User'),
+    username: typeof userData.username === 'string' && userData.username ? userData.username : undefined,
+    email: String(userData.email || fallbackEmail || ''),
+    openingBalance: Number(userData.openingBalance || 0),
+    currency: (['INR', 'USD', 'EUR', 'GBP'].includes(String(userData.currency))
+      ? String(userData.currency)
+      : 'INR') as UserProfile['currency'],
+    date_format: String(userData.dateFormat || 'DD/MM/YYYY'),
+    theme: userData.theme === 'dark' ? 'dark' : 'light',
+    dailyLimit: Number(userData.dailyLimit ?? 1500),
+    avatarUrl: typeof userData.avatarUrl === 'string' && userData.avatarUrl ? userData.avatarUrl : null,
+  };
+  const notificationSettings = {
+    notify_budget_80: userData.notifyBudget80 === false ? 0 : 1,
+    notify_budget_exceeded: userData.notifyBudgetExceeded === false ? 0 : 1,
+    notify_upcoming_bills: userData.notifyUpcomingBills === false ? 0 : 1,
+    notify_daily_limit: userData.notifyDailyLimit === false ? 0 : 1,
+    notify_unusual_spend: userData.notifyUnusualSpend === false ? 0 : 1,
+    notify_goal_progress: userData.notifyGoalProgress === false ? 0 : 1,
+  };
+  return { user, notificationSettings };
+}
+
+function mapCategoryDoc(id: string, data: Record<string, unknown>) {
+  return {
+    id,
+    name: String(data.name || ''),
+    type: (data.type === 'income' ? 'income' : 'expense') as 'expense' | 'income',
+    icon: String(data.icon || 'tag'),
+    color: String(data.color || '#059669'),
+    is_default: data.isDefault ? 1 : 0,
+  };
+}
+
+function mapPaymentMethodDoc(id: string, data: Record<string, unknown>) {
+  return {
+    id,
+    name: String(data.name || ''),
+    icon: String(data.icon || 'wallet'),
+    is_default: data.isDefault ? 1 : 0,
+  };
+}
+
+function mapTransactionDoc(id: string, data: Record<string, unknown>) {
+  const photoId = typeof data.photoId === 'string' && data.photoId ? data.photoId : null;
+  return {
+    id,
+    type: (data.type === 'income' ? 'income' : 'expense') as 'expense' | 'income',
+    title: String(data.title || ''),
+    amount: Number(data.amount || 0),
+    tx_date: String(data.txDate || toIsoDate(new Date())),
+    tx_time: data.txTime ? String(data.txTime) : null,
+    category_id: String(data.categoryId || ''),
+    payment_method_id: String(data.paymentMethodId || ''),
+    notes: String(data.notes || ''),
+    photo_id: photoId,
+    has_photo: Boolean(photoId),
+    is_refund: data.isRefund ? 1 : 0,
+    created_at: toIsoTimestamp(data.createdAt),
+  };
+}
+
+function mapBudgetDoc(id: string, data: Record<string, unknown>) {
+  return {
+    id,
+    period_type: (['monthly', 'weekly', 'daily', 'category'].includes(String(data.periodType))
+      ? String(data.periodType)
+      : 'category') as WorkspaceState['budgets'][number]['period_type'],
+    category_id: data.categoryId ? String(data.categoryId) : null,
+    amount: Number(data.amount || 0),
+    alert_threshold_pct: Number(data.alertThresholdPct ?? 80),
+  };
+}
+
+function mapSavingsGoalDoc(id: string, data: Record<string, unknown>) {
+  return {
+    id,
+    name: String(data.name || ''),
+    target: Number(data.target || 0),
+    saved: Number(data.saved || 0),
+    target_date: data.targetDate ? String(data.targetDate) : null,
+    description: String(data.description || ''),
+    created_at: toIsoTimestamp(data.createdAt),
+  };
+}
+
+function mapSavingsHistoryDoc(id: string, data: Record<string, unknown>) {
+  return {
+    id,
+    goal_id: String(data.goalId || ''),
+    goal_name: String(data.goalName || ''),
+    type: (data.type === 'withdrawal' ? 'withdrawal' : 'deposit') as 'deposit' | 'withdrawal',
+    amount: Number(data.amount || 0),
+    tx_date: String(data.txDate || toIsoDate(new Date())),
+    notes: String(data.notes || ''),
+    created_at: toIsoTimestamp(data.createdAt),
+  };
+}
+
+function mapRecurringDoc(id: string, data: Record<string, unknown>) {
+  return {
+    id,
+    title: String(data.title || ''),
+    type: (data.type === 'income' ? 'income' : 'expense') as 'expense' | 'income',
+    amount: Number(data.amount || 0),
+    frequency: (['daily', 'weekly', 'monthly', 'yearly'].includes(String(data.frequency))
+      ? String(data.frequency)
+      : 'monthly') as WorkspaceState['recurringTransactions'][number]['frequency'],
+    due_date: String(data.dueDate || toIsoDate(new Date())),
+    next_run_date: String(data.nextRunDate || toIsoDate(new Date())),
+    last_generated_date: data.lastGeneratedDate ? String(data.lastGeneratedDate) : null,
+    status: (data.status === 'paid' ? 'paid' : 'unpaid') as 'paid' | 'unpaid',
+    category_id: String(data.categoryId || ''),
+    payment_method_id: String(data.paymentMethodId || ''),
+    reminder_days: Number(data.reminderDays ?? 3),
+  };
+}
+
+function mapChallengeDoc(id: string, data: Record<string, unknown>) {
+  return {
+    id,
+    title: String(data.title || ''),
+    description: String(data.description || ''),
+    category_id: data.categoryId ? String(data.categoryId) : null,
+    targetAmount: Number(data.targetAmount || 0),
+    loggedSaved: Number(data.loggedSaved || 0),
+    success_days: Number(data.successDays || 0),
+    start_date: String(data.startDate || toIsoDate(new Date())),
+    end_date: String(data.endDate || toIsoDate(new Date())),
+    status: (['ongoing', 'completed', 'failed'].includes(String(data.status))
+      ? String(data.status)
+      : 'ongoing') as WorkspaceState['challenges'][number]['status'],
+  };
+}
+
+function mapAssetDoc(id: string, data: Record<string, unknown>) {
+  return {
+    id,
+    name: String(data.name || ''),
+    category: String(data.category || 'Other'),
+    amount: Number(data.amount || 0),
+    notes: String(data.notes || ''),
+  };
+}
+
+function mapLiabilityDoc(id: string, data: Record<string, unknown>) {
+  return {
+    id,
+    name: String(data.name || ''),
+    category: String(data.category || 'Other Debts'),
+    amount: Number(data.amount || 0),
+    notes: String(data.notes || ''),
+  };
+}
+
+function mapNotificationDoc(id: string, data: Record<string, unknown>) {
+  return {
+    id,
+    type: String(data.type || 'info'),
+    title: String(data.title || ''),
+    message: String(data.message || ''),
+    severity: (['info', 'success', 'warning', 'danger'].includes(String(data.severity))
+      ? String(data.severity)
+      : 'info') as WorkspaceState['notifications'][number]['severity'],
+    is_read: data.isRead ? 1 : 0,
+    created_at: toIsoTimestamp(data.createdAt),
+  };
 }
 
 export async function ensureFirebaseUserWorkspace(
@@ -182,6 +438,7 @@ export async function ensureFirebaseUserWorkspace(
         dateFormat: 'DD/MM/YYYY',
         theme: 'light',
         dailyLimit: 1500,
+        avatarUrl: null,
         notifyBudget80: true,
         notifyBudgetExceeded: true,
         notifyUpcomingBills: true,
@@ -286,139 +543,22 @@ export async function ensureFirebaseUserWorkspace(
       fetchSubcollection(uid, 'notifications'),
     ]);
 
+    const mappedUser = mapUserFields(uid, userData, firebaseUser.email || '');
     const state: WorkspaceState = {
-      user: {
-        id: uid,
-        name: String(userData.name || 'PennyWise User'),
-        username: typeof userData.username === 'string' && userData.username ? userData.username : undefined,
-        email: String(userData.email || firebaseUser.email || ''),
-        openingBalance: Number(userData.openingBalance || 0),
-        currency: (['INR', 'USD', 'EUR', 'GBP'].includes(String(userData.currency))
-          ? String(userData.currency)
-          : 'INR') as UserProfile['currency'],
-        date_format: String(userData.dateFormat || 'DD/MM/YYYY'),
-        theme: userData.theme === 'dark' ? 'dark' : 'light',
-        dailyLimit: Number(userData.dailyLimit ?? 1500),
-      },
-      notificationSettings: {
-        notify_budget_80: userData.notifyBudget80 === false ? 0 : 1,
-        notify_budget_exceeded: userData.notifyBudgetExceeded === false ? 0 : 1,
-        notify_upcoming_bills: userData.notifyUpcomingBills === false ? 0 : 1,
-        notify_daily_limit: userData.notifyDailyLimit === false ? 0 : 1,
-        notify_unusual_spend: userData.notifyUnusualSpend === false ? 0 : 1,
-        notify_goal_progress: userData.notifyGoalProgress === false ? 0 : 1,
-      },
-      categories: catDocs.map((d) => ({
-        id: d.id,
-        name: String(d.data.name || ''),
-        type: d.data.type === 'income' ? 'income' : 'expense',
-        icon: String(d.data.icon || 'tag'),
-        color: String(d.data.color || '#059669'),
-        is_default: d.data.isDefault ? 1 : 0,
-      })),
-      paymentMethods: pmDocs.map((d) => ({
-        id: d.id,
-        name: String(d.data.name || ''),
-        icon: String(d.data.icon || 'wallet'),
-        is_default: d.data.isDefault ? 1 : 0,
-      })),
-      transactions: txDocs.map((d) => ({
-        id: d.id,
-        type: d.data.type === 'income' ? 'income' : 'expense',
-        title: String(d.data.title || ''),
-        amount: Number(d.data.amount || 0),
-        tx_date: String(d.data.txDate || toIsoDate(new Date())),
-        tx_time: d.data.txTime ? String(d.data.txTime) : null,
-        category_id: String(d.data.categoryId || ''),
-        payment_method_id: String(d.data.paymentMethodId || ''),
-        notes: String(d.data.notes || ''),
-        is_refund: d.data.isRefund ? 1 : 0,
-        created_at: toIsoTimestamp(d.data.createdAt),
-      })),
-      budgets: budgetDocs.map((d) => ({
-        id: d.id,
-        period_type: (['monthly', 'weekly', 'daily', 'category'].includes(String(d.data.periodType))
-          ? String(d.data.periodType)
-          : 'category') as WorkspaceState['budgets'][number]['period_type'],
-        category_id: d.data.categoryId ? String(d.data.categoryId) : null,
-        amount: Number(d.data.amount || 0),
-        alert_threshold_pct: Number(d.data.alertThresholdPct ?? 80),
-      })),
-      savingsGoals: goalDocs.map((d) => ({
-        id: d.id,
-        name: String(d.data.name || ''),
-        target: Number(d.data.target || 0),
-        saved: Number(d.data.saved || 0),
-        target_date: d.data.targetDate ? String(d.data.targetDate) : null,
-        description: String(d.data.description || ''),
-        created_at: toIsoTimestamp(d.data.createdAt),
-      })),
-      savingsHistory: historyDocs.map((d) => ({
-        id: d.id,
-        goal_id: String(d.data.goalId || ''),
-        goal_name: String(d.data.goalName || ''),
-        type: d.data.type === 'withdrawal' ? 'withdrawal' : 'deposit',
-        amount: Number(d.data.amount || 0),
-        tx_date: String(d.data.txDate || toIsoDate(new Date())),
-        notes: String(d.data.notes || ''),
-        created_at: toIsoTimestamp(d.data.createdAt),
-      })),
-      recurringTransactions: recDocs.map((d) => ({
-        id: d.id,
-        title: String(d.data.title || ''),
-        type: d.data.type === 'income' ? 'income' : 'expense',
-        amount: Number(d.data.amount || 0),
-        frequency: (['daily', 'weekly', 'monthly', 'yearly'].includes(String(d.data.frequency))
-          ? String(d.data.frequency)
-          : 'monthly') as WorkspaceState['recurringTransactions'][number]['frequency'],
-        due_date: String(d.data.dueDate || toIsoDate(new Date())),
-        next_run_date: String(d.data.nextRunDate || toIsoDate(new Date())),
-        last_generated_date: d.data.lastGeneratedDate ? String(d.data.lastGeneratedDate) : null,
-        status: d.data.status === 'paid' ? 'paid' : 'unpaid',
-        category_id: String(d.data.categoryId || ''),
-        payment_method_id: String(d.data.paymentMethodId || ''),
-        reminder_days: Number(d.data.reminderDays ?? 3),
-      })),
-      challenges: chalDocs.map((d) => ({
-        id: d.id,
-        title: String(d.data.title || ''),
-        description: String(d.data.description || ''),
-        category_id: d.data.categoryId ? String(d.data.categoryId) : null,
-        targetAmount: Number(d.data.targetAmount || 0),
-        loggedSaved: Number(d.data.loggedSaved || 0),
-        success_days: Number(d.data.successDays || 0),
-        start_date: String(d.data.startDate || toIsoDate(new Date())),
-        end_date: String(d.data.endDate || toIsoDate(new Date())),
-        status: (['ongoing', 'completed', 'failed'].includes(String(d.data.status))
-          ? String(d.data.status)
-          : 'ongoing') as WorkspaceState['challenges'][number]['status'],
-      })),
-      assets: assetDocs.map((d) => ({
-        id: d.id,
-        name: String(d.data.name || ''),
-        category: String(d.data.category || 'Other'),
-        amount: Number(d.data.amount || 0),
-        notes: String(d.data.notes || ''),
-      })),
-      liabilities: liabDocs.map((d) => ({
-        id: d.id,
-        name: String(d.data.name || ''),
-        category: String(d.data.category || 'Other Debts'),
-        amount: Number(d.data.amount || 0),
-        notes: String(d.data.notes || ''),
-      })),
+      user: mappedUser.user,
+      notificationSettings: mappedUser.notificationSettings,
+      categories: catDocs.map((d) => mapCategoryDoc(d.id, d.data)),
+      paymentMethods: pmDocs.map((d) => mapPaymentMethodDoc(d.id, d.data)),
+      transactions: txDocs.map((d) => mapTransactionDoc(d.id, d.data)),
+      budgets: budgetDocs.map((d) => mapBudgetDoc(d.id, d.data)),
+      savingsGoals: goalDocs.map((d) => mapSavingsGoalDoc(d.id, d.data)),
+      savingsHistory: historyDocs.map((d) => mapSavingsHistoryDoc(d.id, d.data)),
+      recurringTransactions: recDocs.map((d) => mapRecurringDoc(d.id, d.data)),
+      challenges: chalDocs.map((d) => mapChallengeDoc(d.id, d.data)),
+      assets: assetDocs.map((d) => mapAssetDoc(d.id, d.data)),
+      liabilities: liabDocs.map((d) => mapLiabilityDoc(d.id, d.data)),
       notifications: notifDocs
-        .map((d) => ({
-          id: d.id,
-          type: String(d.data.type || 'info'),
-          title: String(d.data.title || ''),
-          message: String(d.data.message || ''),
-          severity: (['info', 'success', 'warning', 'danger'].includes(String(d.data.severity))
-            ? String(d.data.severity)
-            : 'info') as WorkspaceState['notifications'][number]['severity'],
-          is_read: d.data.isRead ? 1 : 0,
-          created_at: toIsoTimestamp(d.data.createdAt),
-        }))
+        .map((d) => mapNotificationDoc(d.id, d.data))
         .sort((a, b) => b.created_at.localeCompare(a.created_at))
         .slice(0, 60),
     };
@@ -432,6 +572,146 @@ export async function ensureFirebaseUserWorkspace(
   } finally {
     loadPromise = null;
   }
+}
+
+export function subscribeFirebaseWorkspace(
+  uid: string,
+  onRemoteUpdate: (snapshot: {
+    user: UserProfile;
+    notificationSettings: WorkspaceState['notificationSettings'];
+  }) => void
+): () => void {
+  if (!auth.currentUser || auth.currentUser.uid !== uid) {
+    return () => {};
+  }
+
+  let disposed = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+
+  const scheduleNotify = () => {
+    if (disposed || !cachedWorkspace || cachedUid !== uid) return;
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => {
+      if (disposed || !cachedWorkspace || cachedUid !== uid) return;
+      onRemoteUpdate({
+        user: cachedWorkspace.user,
+        notificationSettings: cachedWorkspace.notificationSettings,
+      });
+    }, 140);
+  };
+
+  const unsubs: Array<() => void> = [];
+
+  let userInitial = true;
+  const userPath = `users/${uid}`;
+  unsubs.push(
+    onSnapshot(
+      doc(db, 'users', uid),
+      (snap) => {
+        if (disposed || cachedUid !== uid || !cachedWorkspace || !snap.exists()) return;
+        const mapped = mapUserFields(uid, snap.data(), cachedWorkspace.user.email);
+        cachedWorkspace.user = mapped.user;
+        cachedWorkspace.notificationSettings = mapped.notificationSettings;
+        if (userInitial) {
+          userInitial = false;
+          return;
+        }
+        scheduleNotify();
+      },
+      (error) => {
+        handleFirestoreError(error, OperationType.GET, userPath);
+      }
+    )
+  );
+
+  const watchSubcollection = (
+    subName: string,
+    maxDocs: number | null,
+    applyDocs: (docs: Array<{ id: string; data: Record<string, unknown> }>) => void
+  ) => {
+    let initial = true;
+    const path = `users/${uid}/${subName}`;
+    const q = maxDocs
+      ? query(collection(db, 'users', uid, subName), limit(maxDocs))
+      : collection(db, 'users', uid, subName);
+    unsubs.push(
+      onSnapshot(
+        q,
+        (snap) => {
+          if (disposed || cachedUid !== uid || !cachedWorkspace) return;
+          applyDocs(snap.docs.map((d) => ({ id: d.id, data: d.data() })));
+          if (initial) {
+            initial = false;
+            return;
+          }
+          scheduleNotify();
+        },
+        (error) => {
+          handleFirestoreError(error, OperationType.LIST, path);
+        }
+      )
+    );
+  };
+
+  watchSubcollection('categories', null, (docs) => {
+    if (!cachedWorkspace) return;
+    cachedWorkspace.categories = docs.map((d) => mapCategoryDoc(d.id, d.data));
+  });
+  watchSubcollection('paymentMethods', null, (docs) => {
+    if (!cachedWorkspace) return;
+    cachedWorkspace.paymentMethods = docs.map((d) => mapPaymentMethodDoc(d.id, d.data));
+  });
+  watchSubcollection('transactions', null, (docs) => {
+    if (!cachedWorkspace) return;
+    cachedWorkspace.transactions = docs.map((d) => mapTransactionDoc(d.id, d.data));
+  });
+  watchSubcollection('budgets', null, (docs) => {
+    if (!cachedWorkspace) return;
+    cachedWorkspace.budgets = docs.map((d) => mapBudgetDoc(d.id, d.data));
+  });
+  watchSubcollection('savingsGoals', null, (docs) => {
+    if (!cachedWorkspace) return;
+    cachedWorkspace.savingsGoals = docs.map((d) => mapSavingsGoalDoc(d.id, d.data));
+  });
+  watchSubcollection('savingsHistory', null, (docs) => {
+    if (!cachedWorkspace) return;
+    cachedWorkspace.savingsHistory = docs.map((d) => mapSavingsHistoryDoc(d.id, d.data));
+  });
+  watchSubcollection('recurringTransactions', null, (docs) => {
+    if (!cachedWorkspace) return;
+    cachedWorkspace.recurringTransactions = docs.map((d) => mapRecurringDoc(d.id, d.data));
+  });
+  watchSubcollection('challenges', null, (docs) => {
+    if (!cachedWorkspace) return;
+    cachedWorkspace.challenges = docs.map((d) => mapChallengeDoc(d.id, d.data));
+  });
+  watchSubcollection('assets', null, (docs) => {
+    if (!cachedWorkspace) return;
+    cachedWorkspace.assets = docs.map((d) => mapAssetDoc(d.id, d.data));
+  });
+  watchSubcollection('liabilities', null, (docs) => {
+    if (!cachedWorkspace) return;
+    cachedWorkspace.liabilities = docs.map((d) => mapLiabilityDoc(d.id, d.data));
+  });
+  watchSubcollection('notifications', 200, (docs) => {
+    if (!cachedWorkspace) return;
+    cachedWorkspace.notifications = docs
+      .map((d) => mapNotificationDoc(d.id, d.data))
+      .sort((a, b) => b.created_at.localeCompare(a.created_at))
+      .slice(0, 60);
+  });
+
+  return () => {
+    disposed = true;
+    if (timer) clearTimeout(timer);
+    for (const unsub of unsubs) {
+      try {
+        unsub();
+      } catch {
+        // ignore cleanup failure
+      }
+    }
+  };
 }
 
 async function createAlertNotification(
@@ -533,7 +813,7 @@ export async function getActiveInsightsSnapshot(): Promise<InsightsSnapshot> {
     return computeInsightsSnapshot(state);
   }
   if (isDemoModeActive()) {
-    return computeInsightsSnapshot(loadDemoState());
+    return computeInsightsSnapshot(await loadDemoStateAsync());
   }
   throw new Error('Authentication required');
 }
@@ -559,9 +839,9 @@ export async function handleWorkspaceApiRequest<T = unknown>(
   }
 
   const uid = fbUser ? fbUser.uid : null;
-  const state = fbUser ? await ensureFirebaseUserWorkspace(fbUser) : loadDemoState();
-  const persistDemo = () => {
-    if (!uid) saveDemoState(state);
+  const state = fbUser ? await ensureFirebaseUserWorkspace(fbUser) : await loadDemoStateAsync();
+  const persistDemo = async () => {
+    if (!uid) await saveDemoStateAsync(state);
   };
 
   const parsedUrl = new URL(url, 'http://localhost');
@@ -578,7 +858,7 @@ export async function handleWorkspaceApiRequest<T = unknown>(
   }
 
   if (pathname === '/api/profile' && method === 'PATCH') {
-    const { name, username, openingBalance, currency, dateFormat, theme, dailyLimit } = body;
+    const { name, username, openingBalance, currency, dateFormat, theme, dailyLimit, avatarUrl } = body;
     const updates: Record<string, unknown> = {};
 
     if (typeof name === 'string' && name.trim().length >= 2) {
@@ -634,6 +914,11 @@ export async function handleWorkspaceApiRequest<T = unknown>(
         }
       }
     }
+    if (avatarUrl !== undefined) {
+      const cleanAvatar = parseValidAvatarUpload(avatarUrl);
+      state.user.avatarUrl = cleanAvatar;
+      updates.avatarUrl = cleanAvatar;
+    }
 
     if (uid && Object.keys(updates).length > 0) {
       try {
@@ -645,7 +930,7 @@ export async function handleWorkspaceApiRequest<T = unknown>(
         handleFirestoreError(err, OperationType.UPDATE, `users/${uid}`);
       }
     }
-    persistDemo();
+    await persistDemo();
     return { user: state.user } as T;
   }
 
@@ -674,7 +959,7 @@ export async function handleWorkspaceApiRequest<T = unknown>(
         handleFirestoreError(err, OperationType.UPDATE, `users/${uid}`);
       }
     }
-    persistDemo();
+    await persistDemo();
     return { notificationSettings: state.notificationSettings } as T;
   }
 
@@ -746,7 +1031,7 @@ export async function handleWorkspaceApiRequest<T = unknown>(
       is_default: 0,
     };
     state.categories.push(created);
-    persistDemo();
+    await persistDemo();
     return { category: created } as T;
   }
 
@@ -780,7 +1065,7 @@ export async function handleWorkspaceApiRequest<T = unknown>(
       existing.name = cleanName;
       existing.icon = cleanIcon;
       existing.color = cleanColor;
-      persistDemo();
+      await persistDemo();
       return { category: existing } as T;
     }
 
@@ -798,7 +1083,7 @@ export async function handleWorkspaceApiRequest<T = unknown>(
         }
       }
       state.categories.splice(idx, 1);
-      persistDemo();
+      await persistDemo();
       return { ok: true } as T;
     }
   }
@@ -837,7 +1122,7 @@ export async function handleWorkspaceApiRequest<T = unknown>(
     }
     const created = { id, name: cleanName, icon: cleanIcon, is_default: 0 };
     state.paymentMethods.push(created);
-    persistDemo();
+    await persistDemo();
     return { paymentMethod: created } as T;
   }
 
@@ -857,7 +1142,7 @@ export async function handleWorkspaceApiRequest<T = unknown>(
       }
     }
     state.paymentMethods.splice(idx, 1);
-    persistDemo();
+    await persistDemo();
     return { ok: true } as T;
   }
 
@@ -866,8 +1151,54 @@ export async function handleWorkspaceApiRequest<T = unknown>(
     return computeFilteredTransactions(state, parsedUrl.searchParams) as T;
   }
 
+  const txPhotoMatch = pathname.match(/^\/api\/transactions\/([^/]+)\/photo$/);
+  if (txPhotoMatch && method === 'GET') {
+    const id = decodeURIComponent(txPhotoMatch[1]);
+    const tx = state.transactions.find((t) => t.id === id);
+    if (!tx) throw new Error('Transaction not found.');
+    if (!tx.photo_id) {
+      return { photoUrl: null, fileName: null, mimeType: null } as T;
+    }
+    if (uid) {
+      const photoPath = `users/${uid}/transactionPhotos/${tx.photo_id}`;
+      try {
+        const snap = await getDoc(doc(db, 'users', uid, 'transactionPhotos', tx.photo_id));
+        if (!snap.exists()) {
+          return { photoUrl: null, fileName: null, mimeType: null } as T;
+        }
+        const data = snap.data();
+        return {
+          photoUrl: typeof data.dataUrl === 'string' ? data.dataUrl : null,
+          fileName: typeof data.fileName === 'string' ? data.fileName : null,
+          mimeType: typeof data.mimeType === 'string' ? data.mimeType : null,
+        } as T;
+      } catch (err) {
+        return handleFirestoreError(err, OperationType.GET, photoPath);
+      }
+    }
+    const localPhoto = state.transactionPhotos?.[tx.photo_id];
+    return {
+      photoUrl: localPhoto?.dataUrl ?? null,
+      fileName: localPhoto?.fileName ?? null,
+      mimeType: localPhoto?.mimeType ?? null,
+    } as T;
+  }
+
   if (pathname === '/api/transactions' && method === 'POST') {
-    const { type, title, amount, txDate, txTime, categoryId, paymentMethodId, notes, isRefund } = body;
+    const {
+      type,
+      title,
+      amount,
+      txDate,
+      txTime,
+      categoryId,
+      paymentMethodId,
+      notes,
+      photoDataUrl,
+      photoFileName,
+      isRefund,
+      clientRequestId,
+    } = body;
     if (type !== 'expense' && type !== 'income') {
       throw new Error('Transaction type must be expense or income.');
     }
@@ -881,6 +1212,8 @@ export async function handleWorkspaceApiRequest<T = unknown>(
     if (!isIsoDateStr(txDate)) {
       throw new Error('Valid date (YYYY-MM-DD) is required.');
     }
+    const parsedPhoto = parseValidPhotoUpload(photoDataUrl, photoFileName);
+
     const catId = String(categoryId || '');
     const pmId = String(paymentMethodId || '');
     const cat = state.categories.find((c) => c.id === catId && c.type === type);
@@ -893,8 +1226,58 @@ export async function handleWorkspaceApiRequest<T = unknown>(
     const cleanNotes = typeof notes === 'string' ? notes.trim().slice(0, 500) : '';
     const refundBool = Boolean(isRefund);
 
-    const id = makeDocId('tx');
+    const cleanReqId =
+      typeof clientRequestId === 'string' && /^[a-zA-Z0-9_-]{8,80}$/.test(clientRequestId.trim())
+        ? clientRequestId.trim()
+        : null;
+    const id = cleanReqId ? `tx_${cleanReqId}` : makeDocId('tx');
+
+    if (state.transactions.some((t) => t.id === id)) {
+      return { id, deduplicated: true } as T;
+    }
+
+    if (uid && cleanReqId) {
+      const txPath = `users/${uid}/transactions/${id}`;
+      try {
+        const existingSnap = await getDoc(doc(db, 'users', uid, 'transactions', id));
+        if (existingSnap.exists()) {
+          state.transactions.push(mapTransactionDoc(id, existingSnap.data()));
+          return { id, deduplicated: true } as T;
+        }
+      } catch (err) {
+        handleFirestoreError(err, OperationType.GET, txPath);
+      }
+    }
+
+    let photoId: string | null = null;
+    if (parsedPhoto) {
+      photoId = makeDocId('photo');
+      if (uid) {
+        const photoPath = `users/${uid}/transactionPhotos/${photoId}`;
+        try {
+          await setDoc(doc(db, 'users', uid, 'transactionPhotos', photoId), {
+            userId: uid,
+            fileName: parsedPhoto.fileName,
+            mimeType: parsedPhoto.mimeType,
+            dataUrl: parsedPhoto.dataUrl,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        } catch (err) {
+          handleFirestoreError(err, OperationType.CREATE, photoPath);
+        }
+      } else {
+        if (!state.transactionPhotos) state.transactionPhotos = {};
+        state.transactionPhotos[photoId] = {
+          fileName: parsedPhoto.fileName,
+          mimeType: parsedPhoto.mimeType,
+          dataUrl: parsedPhoto.dataUrl,
+        };
+      }
+    }
+
     if (uid) {
+      const txPath = `users/${uid}/transactions/${id}`;
       try {
         await setDoc(doc(db, 'users', uid, 'transactions', id), {
           userId: uid,
@@ -906,33 +1289,41 @@ export async function handleWorkspaceApiRequest<T = unknown>(
           categoryId: catId,
           paymentMethodId: pmId,
           notes: cleanNotes,
+          photoId,
           isRefund: refundBool,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
       } catch (err) {
-        handleFirestoreError(err, OperationType.CREATE, `users/${uid}/transactions/${id}`);
+        if (photoId) {
+          await deleteDoc(doc(db, 'users', uid, 'transactionPhotos', photoId)).catch(() => {});
+        }
+        handleFirestoreError(err, OperationType.CREATE, txPath);
       }
     }
 
-    state.transactions.push({
-      id,
-      type,
-      title: cleanTitle,
-      amount: parsedAmount,
-      tx_date: txDate,
-      tx_time: cleanTime,
-      category_id: catId,
-      payment_method_id: pmId,
-      notes: cleanNotes,
-      is_refund: refundBool ? 1 : 0,
-      created_at: new Date().toISOString(),
-    });
+    if (!state.transactions.some((t) => t.id === id)) {
+      state.transactions.push({
+        id,
+        type,
+        title: cleanTitle,
+        amount: parsedAmount,
+        tx_date: txDate,
+        tx_time: cleanTime,
+        category_id: catId,
+        payment_method_id: pmId,
+        notes: cleanNotes,
+        photo_id: photoId,
+        has_photo: Boolean(photoId),
+        is_refund: refundBool ? 1 : 0,
+        created_at: new Date().toISOString(),
+      });
+    }
 
     if (type === 'expense') {
       await evaluateAlertsForWorkspace(state, uid);
     }
-    persistDemo();
+    await persistDemo();
     return { id } as T;
   }
 
@@ -943,12 +1334,26 @@ export async function handleWorkspaceApiRequest<T = unknown>(
       const existing = state.transactions.find((t) => t.id === id);
       if (!existing) throw new Error('Transaction not found.');
 
-      const { type, title, amount, txDate, txTime, categoryId, paymentMethodId, notes, isRefund } = body;
+      const {
+        type,
+        title,
+        amount,
+        txDate,
+        txTime,
+        categoryId,
+        paymentMethodId,
+        notes,
+        photoDataUrl,
+        photoFileName,
+        removePhoto,
+        isRefund,
+      } = body;
       if (type !== 'expense' && type !== 'income') throw new Error('Invalid type.');
       if (typeof title !== 'string' || !title.trim()) throw new Error('Title is required.');
       const parsedAmount = parsePositiveNum(amount);
       if (parsedAmount === null) throw new Error('Amount must be greater than zero.');
       if (!isIsoDateStr(txDate)) throw new Error('Valid date is required.');
+      const parsedPhoto = parseValidPhotoUpload(photoDataUrl, photoFileName);
 
       const catId = String(categoryId || '');
       const pmId = String(paymentMethodId || '');
@@ -964,6 +1369,37 @@ export async function handleWorkspaceApiRequest<T = unknown>(
       const cleanNotes = typeof notes === 'string' ? notes.trim().slice(0, 500) : '';
       const refundBool = Boolean(isRefund);
 
+      const oldPhotoId = existing.photo_id ?? null;
+      let nextPhotoId: string | null = oldPhotoId;
+
+      if (parsedPhoto) {
+        nextPhotoId = makeDocId('photo');
+        if (uid) {
+          const photoPath = `users/${uid}/transactionPhotos/${nextPhotoId}`;
+          try {
+            await setDoc(doc(db, 'users', uid, 'transactionPhotos', nextPhotoId), {
+              userId: uid,
+              fileName: parsedPhoto.fileName,
+              mimeType: parsedPhoto.mimeType,
+              dataUrl: parsedPhoto.dataUrl,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          } catch (err) {
+            handleFirestoreError(err, OperationType.CREATE, photoPath);
+          }
+        } else {
+          if (!state.transactionPhotos) state.transactionPhotos = {};
+          state.transactionPhotos[nextPhotoId] = {
+            fileName: parsedPhoto.fileName,
+            mimeType: parsedPhoto.mimeType,
+            dataUrl: parsedPhoto.dataUrl,
+          };
+        }
+      } else if (removePhoto === true) {
+        nextPhotoId = null;
+      }
+
       if (uid) {
         try {
           await updateDoc(doc(db, 'users', uid, 'transactions', id), {
@@ -975,12 +1411,21 @@ export async function handleWorkspaceApiRequest<T = unknown>(
             categoryId: catId,
             paymentMethodId: pmId,
             notes: cleanNotes,
+            photoId: nextPhotoId,
             isRefund: refundBool,
             updatedAt: serverTimestamp(),
           });
         } catch (err) {
+          if (parsedPhoto && nextPhotoId) {
+            await deleteDoc(doc(db, 'users', uid, 'transactionPhotos', nextPhotoId)).catch(() => {});
+          }
           handleFirestoreError(err, OperationType.UPDATE, `users/${uid}/transactions/${id}`);
         }
+        if (oldPhotoId && oldPhotoId !== nextPhotoId) {
+          await deleteDoc(doc(db, 'users', uid, 'transactionPhotos', oldPhotoId)).catch(() => {});
+        }
+      } else if (oldPhotoId && oldPhotoId !== nextPhotoId && state.transactionPhotos) {
+        delete state.transactionPhotos[oldPhotoId];
       }
 
       existing.type = type;
@@ -991,27 +1436,35 @@ export async function handleWorkspaceApiRequest<T = unknown>(
       existing.category_id = catId;
       existing.payment_method_id = pmId;
       existing.notes = cleanNotes;
+      existing.photo_id = nextPhotoId;
+      existing.has_photo = Boolean(nextPhotoId);
       existing.is_refund = refundBool ? 1 : 0;
 
       if (type === 'expense') {
         await evaluateAlertsForWorkspace(state, uid);
       }
-      persistDemo();
+      await persistDemo();
       return { ok: true } as T;
     }
 
     if (method === 'DELETE') {
       const idx = state.transactions.findIndex((t) => t.id === id);
       if (idx === -1) throw new Error('Transaction not found.');
+      const oldPhotoId = state.transactions[idx].photo_id ?? null;
       if (uid) {
         try {
           await deleteDoc(doc(db, 'users', uid, 'transactions', id));
         } catch (err) {
           handleFirestoreError(err, OperationType.DELETE, `users/${uid}/transactions/${id}`);
         }
+        if (oldPhotoId) {
+          await deleteDoc(doc(db, 'users', uid, 'transactionPhotos', oldPhotoId)).catch(() => {});
+        }
+      } else if (oldPhotoId && state.transactionPhotos) {
+        delete state.transactionPhotos[oldPhotoId];
       }
       state.transactions.splice(idx, 1);
-      persistDemo();
+      await persistDemo();
       return { ok: true } as T;
     }
   }
@@ -1064,7 +1517,7 @@ export async function handleWorkspaceApiRequest<T = unknown>(
       });
     }
     await evaluateAlertsForWorkspace(state, uid);
-    persistDemo();
+    await persistDemo();
     return { amount } as T;
   }
 
@@ -1117,7 +1570,7 @@ export async function handleWorkspaceApiRequest<T = unknown>(
         }
       }
       await evaluateAlertsForWorkspace(state, uid);
-      persistDemo();
+      await persistDemo();
       return { id: existing.id } as T;
     }
 
@@ -1160,7 +1613,7 @@ export async function handleWorkspaceApiRequest<T = unknown>(
     }
 
     await evaluateAlertsForWorkspace(state, uid);
-    persistDemo();
+    await persistDemo();
     return { id } as T;
   }
 
@@ -1202,7 +1655,7 @@ export async function handleWorkspaceApiRequest<T = unknown>(
         }
       }
       await evaluateAlertsForWorkspace(state, uid);
-      persistDemo();
+      await persistDemo();
       return { ok: true } as T;
     }
 
@@ -1219,7 +1672,7 @@ export async function handleWorkspaceApiRequest<T = unknown>(
         }
       }
       state.budgets.splice(idx, 1);
-      persistDemo();
+      await persistDemo();
       return { ok: true } as T;
     }
   }
@@ -1304,7 +1757,7 @@ export async function handleWorkspaceApiRequest<T = unknown>(
       });
     }
 
-    persistDemo();
+    await persistDemo();
     return { id: goalId } as T;
   }
 
@@ -1378,7 +1831,7 @@ export async function handleWorkspaceApiRequest<T = unknown>(
       });
     }
 
-    persistDemo();
+    await persistDemo();
     return { ok: true } as T;
   }
 
@@ -1415,7 +1868,7 @@ export async function handleWorkspaceApiRequest<T = unknown>(
       goal.target = target;
       goal.target_date = cleanDate;
       goal.description = cleanDesc;
-      persistDemo();
+      await persistDemo();
       return { ok: true } as T;
     }
 
@@ -1438,7 +1891,7 @@ export async function handleWorkspaceApiRequest<T = unknown>(
       }
       state.savingsGoals.splice(idx, 1);
       state.savingsHistory = state.savingsHistory.filter((h) => h.goal_id !== id);
-      persistDemo();
+      await persistDemo();
       return { ok: true } as T;
     }
   }
@@ -1510,7 +1963,7 @@ export async function handleWorkspaceApiRequest<T = unknown>(
       payment_method_id: pmId,
       reminder_days: remDays,
     });
-    persistDemo();
+    await persistDemo();
     return { id } as T;
   }
 
@@ -1578,7 +2031,7 @@ export async function handleWorkspaceApiRequest<T = unknown>(
     if (rec.type === 'expense') {
       await evaluateAlertsForWorkspace(state, uid);
     }
-    persistDemo();
+    await persistDemo();
     return { ok: true } as T;
   }
 
@@ -1595,7 +2048,7 @@ export async function handleWorkspaceApiRequest<T = unknown>(
       }
     }
     state.recurringTransactions.splice(idx, 1);
-    persistDemo();
+    await persistDemo();
     return { ok: true } as T;
   }
 
@@ -1628,7 +2081,7 @@ export async function handleWorkspaceApiRequest<T = unknown>(
         }
       }
       n.is_read = 1;
-      persistDemo();
+      await persistDemo();
     }
     return { ok: true } as T;
   }
@@ -1650,7 +2103,7 @@ export async function handleWorkspaceApiRequest<T = unknown>(
       }
     }
     for (const n of state.notifications) n.is_read = 1;
-    persistDemo();
+    await persistDemo();
     return { ok: true } as T;
   }
 
@@ -1667,7 +2120,7 @@ export async function handleWorkspaceApiRequest<T = unknown>(
         }
       }
       state.notifications.splice(idx, 1);
-      persistDemo();
+      await persistDemo();
     }
     return { ok: true } as T;
   }
@@ -1723,7 +2176,7 @@ export async function handleWorkspaceApiRequest<T = unknown>(
       end_date: endDate,
       status: 'ongoing',
     });
-    persistDemo();
+    await persistDemo();
     return { id } as T;
   }
 
@@ -1752,7 +2205,7 @@ export async function handleWorkspaceApiRequest<T = unknown>(
 
     chal.loggedSaved = nextLoggedSaved;
     chal.success_days = nextSuccessDays;
-    persistDemo();
+    await persistDemo();
     return { ok: true } as T;
   }
 
@@ -1780,7 +2233,7 @@ export async function handleWorkspaceApiRequest<T = unknown>(
       }
     }
     chal.status = nextStatus;
-    persistDemo();
+    await persistDemo();
     return { ok: true } as T;
   }
 
@@ -1797,7 +2250,7 @@ export async function handleWorkspaceApiRequest<T = unknown>(
         }
       }
       state.challenges.splice(idx, 1);
-      persistDemo();
+      await persistDemo();
     }
     return { ok: true } as T;
   }
@@ -1835,7 +2288,7 @@ export async function handleWorkspaceApiRequest<T = unknown>(
       }
     }
     state.assets.push({ id, name: cleanName, category: cat, amount: val, notes: cleanNotes });
-    persistDemo();
+    await persistDemo();
     return { id } as T;
   }
 
@@ -1852,7 +2305,7 @@ export async function handleWorkspaceApiRequest<T = unknown>(
         }
       }
       state.assets.splice(idx, 1);
-      persistDemo();
+      await persistDemo();
     }
     return { ok: true } as T;
   }
@@ -1886,7 +2339,7 @@ export async function handleWorkspaceApiRequest<T = unknown>(
       }
     }
     state.liabilities.push({ id, name: cleanName, category: cat, amount: val, notes: cleanNotes });
-    persistDemo();
+    await persistDemo();
     return { id } as T;
   }
 
@@ -1903,7 +2356,7 @@ export async function handleWorkspaceApiRequest<T = unknown>(
         }
       }
       state.liabilities.splice(idx, 1);
-      persistDemo();
+      await persistDemo();
     }
     return { ok: true } as T;
   }
@@ -1996,32 +2449,51 @@ export async function handleWorkspaceApiRequest<T = unknown>(
     };
 
     if (Array.isArray(transactions)) {
-      for (const raw of transactions.slice(0, 300)) {
+      const existingTxCounts = new Map<string, number>();
+      for (const existingTx of state.transactions) {
+        const sig = `${existingTx.type}|${existingTx.title.trim().toLowerCase()}|${Math.round(existingTx.amount * 100)}|${existingTx.tx_date}|${(existingTx.tx_time ?? '').trim()}|${(existingTx.notes ?? '').trim().toLowerCase()}`;
+        existingTxCounts.set(sig, (existingTxCounts.get(sig) ?? 0) + 1);
+      }
+      const seenImportTx = new Map<string, number>();
+
+      const pendingWrites: Array<{ id: string; payload: Record<string, unknown> }> = [];
+      for (const raw of transactions.slice(0, 50000)) {
         if (!raw || typeof raw !== 'object') continue;
         const item = raw as Record<string, unknown>;
         const txType = item.type === 'income' ? 'income' : 'expense';
         const title = typeof item.title === 'string' ? item.title.trim().slice(0, 160) : '';
         const amount = parsePositiveNum(item.amount);
         if (!title || amount === null || !isIsoDateStr(item.tx_date)) continue;
+        const txTime = typeof item.tx_time === 'string' && item.tx_time ? item.tx_time.slice(0, 10) : null;
+        const notes = typeof item.notes === 'string' ? item.notes.trim().slice(0, 500) : '';
+        const sig = `${txType}|${title.toLowerCase()}|${Math.round(amount * 100)}|${item.tx_date}|${(txTime ?? '').trim()}|${notes.toLowerCase()}`;
+        const seenCount = seenImportTx.get(sig) ?? 0;
+        const existingCount = existingTxCounts.get(sig) ?? 0;
+        seenImportTx.set(sig, seenCount + 1);
+        if (seenCount < existingCount) {
+          continue;
+        }
+
         const catId = await ensureCat(typeof item.category === 'string' ? item.category : 'Other', txType);
         const pmId = await ensurePm(typeof item.payment_method === 'string' ? item.payment_method : 'Cash');
         const id = makeDocId('tx');
-        const txTime = typeof item.tx_time === 'string' && item.tx_time ? item.tx_time.slice(0, 10) : null;
-        const notes = typeof item.notes === 'string' ? item.notes.trim().slice(0, 500) : '';
         if (uid) {
-          await setDoc(doc(db, 'users', uid, 'transactions', id), {
-            userId: uid,
-            type: txType,
-            title,
-            amount,
-            txDate: item.tx_date,
-            txTime,
-            categoryId: catId,
-            paymentMethodId: pmId,
-            notes,
-            isRefund: false,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
+          pendingWrites.push({
+            id,
+            payload: {
+              userId: uid,
+              type: txType,
+              title,
+              amount,
+              txDate: item.tx_date,
+              txTime,
+              categoryId: catId,
+              paymentMethodId: pmId,
+              notes,
+              isRefund: false,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            },
           });
         }
         state.transactions.push({
@@ -2039,10 +2511,21 @@ export async function handleWorkspaceApiRequest<T = unknown>(
         });
         importedCount += 1;
       }
+
+      if (uid && pendingWrites.length > 0) {
+        for (let i = 0; i < pendingWrites.length; i += 400) {
+          const chunk = pendingWrites.slice(i, i + 400);
+          const batch = writeBatch(db);
+          for (const w of chunk) {
+            batch.set(doc(db, 'users', uid, 'transactions', w.id), w.payload);
+          }
+          await batch.commit();
+        }
+      }
     }
 
     if (Array.isArray(budgets)) {
-      for (const raw of budgets.slice(0, 30)) {
+      for (const raw of budgets.slice(0, 500)) {
         if (!raw || typeof raw !== 'object') continue;
         const b = raw as Record<string, unknown>;
         if (!['monthly', 'weekly', 'daily'].includes(String(b.period_type))) continue;
@@ -2084,13 +2567,19 @@ export async function handleWorkspaceApiRequest<T = unknown>(
     }
 
     if (Array.isArray(goals)) {
-      for (const raw of goals.slice(0, 50)) {
+      const existingGoalSet = new Set(
+        state.savingsGoals.map((g) => `${g.name.trim().toLowerCase()}|${Math.round(g.target * 100)}`)
+      );
+      for (const raw of goals.slice(0, 500)) {
         if (!raw || typeof raw !== 'object') continue;
         const g = raw as Record<string, unknown>;
         const gName = typeof g.name === 'string' ? g.name.trim().slice(0, 120) : '';
         const target = parsePositiveNum(g.target);
         const saved = parseNonNegNum(g.saved ?? 0);
         if (!gName || target === null || saved === null) continue;
+        const gKey = `${gName.toLowerCase()}|${Math.round(target * 100)}`;
+        if (existingGoalSet.has(gKey)) continue;
+        existingGoalSet.add(gKey);
         const id = makeDocId('goal');
         const targetDate = isIsoDateStr(g.target_date) ? g.target_date : null;
         if (uid) {
@@ -2118,13 +2607,14 @@ export async function handleWorkspaceApiRequest<T = unknown>(
       }
     }
 
-    persistDemo();
+    await persistDemo();
     return { ok: true, importedCount } as T;
   }
 
   if (pathname === '/api/account/delete' && method === 'POST') {
     if (fbUser && uid) {
       const subcollections = [
+        'transactionPhotos',
         'transactions',
         'recurringTransactions',
         'savingsHistory',
@@ -2181,11 +2671,7 @@ export async function handleWorkspaceApiRequest<T = unknown>(
       return { ok: true, message: 'Google account workspace permanently deleted.' } as T;
     }
 
-    try {
-      window.localStorage.removeItem(DEMO_STORAGE_KEY);
-    } catch {
-      // ignore
-    }
+    await deleteDemoWorkspaceFromIdb();
     deactivateDemoMode();
     clearStoreCache();
     return { ok: true, message: 'Demo workspace permanently deleted.' } as T;

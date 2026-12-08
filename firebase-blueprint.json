@@ -46,6 +46,11 @@
         "dailyLimit": {
           "type": "number"
         },
+        "avatarUrl": {
+          "type": "string",
+          "maxLength": 180000,
+          "pattern": "^data:image/(jpeg|png|webp|gif);base64,[A-Za-z0-9+/=]+$"
+        },
         "notifyBudget80": { "type": "boolean" },
         "notifyBudgetExceeded": { "type": "boolean" },
         "notifyUpcomingBills": { "type": "boolean" },
@@ -120,6 +125,7 @@
         "categoryId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "paymentMethodId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "notes": { "type": "string", "maxLength": 500 },
+        "photoId": { "type": "string", "maxLength": 128 },
         "isRefund": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -261,6 +267,25 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["userId", "type", "title", "message", "severity", "isRead", "createdAt", "updatedAt"]
+    },
+    "TransactionPhoto": {
+      "title": "TransactionPhoto",
+      "description": "Optional compressed receipt or transaction photo stored separately from transaction list documents.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "fileName": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "mimeType": { "type": "string", "enum": ["image/jpeg", "image/png", "image/webp", "image/gif"] },
+        "dataUrl": {
+          "type": "string",
+          "minLength": 20,
+          "maxLength": 350000,
+          "pattern": "^data:image/(jpeg|png|webp|gif);base64,[A-Za-z0-9+/=]+$"
+        },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "fileName", "mimeType", "dataUrl", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -311,6 +336,10 @@
     "/users/{userId}/notifications/{notifId}": {
       "schema": { "$ref": "#/entities/Notification" },
       "description": "User budget and reminder notifications."
+    },
+    "/users/{userId}/transactionPhotos/{photoId}": {
+      "schema": { "$ref": "#/entities/TransactionPhoto" },
+      "description": "Optional compressed photos attached to income or expense transactions."
     }
   }
 }

@@ -31,6 +31,7 @@ export interface UserProfile {
   date_format: string;
   theme: 'light' | 'dark';
   dailyLimit: number;
+  avatarUrl?: string | null;
   authProvider?: 'password' | 'google' | 'demo';
   hasRecoveryPin?: boolean;
 }
@@ -74,6 +75,9 @@ export interface TransactionItem {
   category_color: string;
   payment_method_name: string;
   notes: string;
+  receipt_id?: string | null;
+  photo_id?: string | null;
+  has_photo?: boolean;
   is_refund: number;
 }
 

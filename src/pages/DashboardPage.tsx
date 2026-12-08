@@ -4,6 +4,7 @@ import {
   ArrowUpRight,
   ChevronRight,
   CreditCard,
+  Image as ImageIcon,
   PiggyBank,
   Plus,
   TrendingDown,
@@ -734,8 +735,14 @@ export function DashboardPage({
                       <DynamicIcon name={tx.category_icon} className="h-4 w-4" />
                     </span>
                     <div className="min-w-0">
-                      <div className="truncate text-sm font-semibold text-slate-900 dark:text-white">
-                        {tx.title}
+                      <div className="flex items-center gap-1.5 truncate text-sm font-semibold text-slate-900 dark:text-white">
+                        <span className="truncate">{tx.title}</span>
+                        {Boolean(tx.has_photo || tx.photo_id || tx.receipt_id) && (
+                          <ImageIcon
+                            className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400"
+                            aria-label="Has saved photo"
+                          />
+                        )}
                       </div>
                       <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400">
                         <span>{tx.category_name}</span>

@@ -310,7 +310,7 @@ export function getDashboardData(
   const recentTx = db
     .prepare(
       `SELECT
-        t.id, t.type, t.title, t.amount_paise, t.tx_date, t.tx_time, t.notes, t.is_refund,
+        t.id, t.type, t.title, t.amount_paise, t.tx_date, t.tx_time, t.notes, t.receipt_id, t.is_refund,
         c.name AS category_name, c.icon AS category_icon, c.color AS category_color,
         pm.name AS payment_method_name
        FROM transactions t
@@ -350,6 +350,7 @@ export function getDashboardData(
     recentTransactions: recentTx.map((t) => ({
       ...t,
       amount: paiseToRupees(Number(t.amount_paise)),
+      has_photo: Boolean(t.receipt_id),
     })),
   };
 }

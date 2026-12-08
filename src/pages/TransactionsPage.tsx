@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
   CheckCircle2,
+  Image as ImageIcon,
   Pencil,
   Plus,
   Repeat,
@@ -452,8 +453,19 @@ export function TransactionsPage({
                               <DynamicIcon name={tx.category_icon} className="h-3.5 w-3.5" />
                             </span>
                             <div>
-                              <div className="font-semibold text-slate-900 dark:text-white">
-                                {tx.title}
+                              <div className="flex items-center gap-1.5 font-semibold text-slate-900 dark:text-white">
+                                <span>{tx.title}</span>
+                                {Boolean(tx.has_photo || tx.photo_id || tx.receipt_id) && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onEditTransaction(tx)}
+                                    title="Has saved photo — click to view"
+                                    aria-label="View transaction photo"
+                                    className="inline-flex items-center text-emerald-600 hover:text-emerald-700 dark:text-emerald-400"
+                                  >
+                                    <ImageIcon className="h-3.5 w-3.5" />
+                                  </button>
+                                )}
                               </div>
                               {tx.notes && (
                                 <div className="max-w-xs truncate text-[11px] text-slate-400">

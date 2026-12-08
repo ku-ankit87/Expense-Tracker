@@ -14,6 +14,9 @@ export const db = new Database(dbPath);
 db.pragma('journal_mode = WAL');
 db.pragma('synchronous = FULL');
 db.pragma('wal_autocheckpoint = 100');
+db.pragma('busy_timeout = 10000');
+db.pragma('cache_size = -16000');
+db.pragma('temp_store = MEMORY');
 db.pragma('foreign_keys = ON');
 
 export function checkpointDatabase(): void {
@@ -171,6 +174,8 @@ export function initializeDatabase(): void {
 
     CREATE INDEX IF NOT EXISTS idx_tx_user_date ON transactions(user_id, tx_date);
     CREATE INDEX IF NOT EXISTS idx_tx_user_type ON transactions(user_id, type);
+    CREATE INDEX IF NOT EXISTS idx_tx_user_receipt ON transactions(user_id, receipt_id);
+    CREATE INDEX IF NOT EXISTS idx_receipts_user ON receipts(user_id);
 
     CREATE TABLE IF NOT EXISTS budgets (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -297,8 +302,35 @@ export function initializeDatabase(): void {
   if (!colNames.has('recovery_pin_hash')) {
     db.exec(`ALTER TABLE users ADD COLUMN recovery_pin_hash TEXT`);
   }
+  if (!colNames.has('vault_verifier_hash')) {
+    db.exec(`ALTER TABLE users ADD COLUMN vault_verifier_hash TEXT`);
+  }
+  if (!colNames.has('pin_verifier_hash')) {
+    db.exec(`ALTER TABLE users ADD COLUMN pin_verifier_hash TEXT`);
+  }
+  if (!colNames.has('needs_password_rebind')) {
+    db.exec(`ALTER TABLE users ADD COLUMN needs_password_rebind INTEGER NOT NULL DEFAULT 0`);
+  }
+  if (!colNames.has('needs_pin_rebind')) {
+    db.exec(`ALTER TABLE users ADD COLUMN needs_pin_rebind INTEGER NOT NULL DEFAULT 0`);
+  }
+  if (!colNames.has('workspace_version')) {
+    db.exec(`ALTER TABLE users ADD COLUMN workspace_version INTEGER NOT NULL DEFAULT 1`);
+  }
+  if (!colNames.has('avatar_data_url')) {
+    db.exec(`ALTER TABLE users ADD COLUMN avatar_data_url TEXT`);
+  }
   db.exec(
     `CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username ON users(username COLLATE NOCASE) WHERE username IS NOT NULL`
+  );
+
+  const txCols = db.prepare(`PRAGMA table_info(transactions)`).all() as Array<{ name: string }>;
+  const txColNames = new Set(txCols.map((c) => c.name));
+  if (!txColNames.has('client_request_id')) {
+    db.exec(`ALTER TABLE transactions ADD COLUMN client_request_id TEXT`);
+  }
+  db.exec(
+    `CREATE UNIQUE INDEX IF NOT EXISTS idx_tx_user_client_req ON transactions(user_id, client_request_id) WHERE client_request_id IS NOT NULL`
   );
 }
 

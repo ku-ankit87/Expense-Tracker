@@ -3,12 +3,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, signOut } from 'firebase/auth';
 import {
   BarChart3,
   Bell,
   CalendarDays,
+  Camera,
   ChevronLeft,
   ChevronRight,
   FileSpreadsheet,
@@ -31,14 +32,25 @@ import { AnimatePresence, MotionConfig, motion } from 'motion/react';
 import { AuthScreen } from './components/AuthScreen';
 import { InteractiveBackground } from './components/InteractiveBackground';
 import { TransactionModal } from './components/TransactionModal';
-import { apiFetch, getAuthMode, setAuthMode, setAuthToken } from './lib/api';
+import { compressAvatarForStorage } from './lib/imageUtils';
+import {
+  apiFetch,
+  getAuthMode,
+  restoreServerSessionFromVault,
+  setAuthMode,
+  setAuthToken,
+  subscribeServerSyncEvents,
+  syncServerWorkspaceSnapshot,
+} from './lib/api';
 import { auth } from './lib/firebase';
 import {
   clearStoreCache,
   deactivateDemoMode,
   ensureFirebaseUserWorkspace,
   isDemoModeActive,
+  subscribeFirebaseWorkspace,
 } from './lib/firestoreStore';
+import { requestPersistentBrowserStorage, setPersistedActiveEmail } from './lib/localVault';
 import { AnalyticsPage } from './pages/AnalyticsPage';
 import { BudgetsPage } from './pages/BudgetsPage';
 import { CalendarPage } from './pages/CalendarPage';
@@ -123,6 +135,12 @@ export default function App() {
   }, []);
 
   const [accountModalOpen, setAccountModalOpen] = useState(false);
+  const [avatarUploading, setAvatarUploading] = useState(false);
+
+  const bootDoneRef = useRef(false);
+  const profileMenuRef = useRef<HTMLDivElement | null>(null);
+  const headerAvatarInputRef = useRef<HTMLInputElement | null>(null);
+  const lastForegroundSyncRef = useRef(0);
 
   // Sync dark mode class on <html>
   useEffect(() => {
@@ -131,33 +149,45 @@ export default function App() {
   }, [user?.theme]);
 
   useEffect(() => {
+    void requestPersistentBrowserStorage();
     const unsubscribe = onAuthStateChanged(auth, async (fbUser) => {
       try {
         if (fbUser) {
           setAuthMode('firebase');
           deactivateDemoMode();
+          setPersistedActiveEmail(fbUser.email || null);
           const ws = await ensureFirebaseUserWorkspace(fbUser);
           setUser(ws.user);
           setNotifSettings(ws.notificationSettings);
           return;
         }
 
-        if (getAuthMode() === 'server') {
+        if (bootDoneRef.current && (getAuthMode() === 'server' || getAuthMode() === 'demo')) {
           return;
         }
 
-        // Check persistent server session cookie (survives browser close/reopen)
-        try {
-          setAuthMode('server');
-          const res = await apiFetch<{
-            user: UserProfile;
-            notificationSettings: NotificationSettings;
-          }>('/api/auth/me');
-          setUser(res.user);
-          setNotifSettings(res.notificationSettings);
-          return;
-        } catch {
-          // No active server session cookie
+        if (!isDemoModeActive()) {
+          // Check persistent server session via stored Bearer token / cookie
+          try {
+            setAuthMode('server');
+            const res = await apiFetch<{
+              user: UserProfile;
+              notificationSettings: NotificationSettings;
+            }>('/api/auth/me');
+            setUser(res.user);
+            setNotifSettings(res.notificationSettings);
+            setPersistedActiveEmail(res.user.email);
+            void syncServerWorkspaceSnapshot();
+            return;
+          } catch {
+            // If server DB restarted or session expired, restore workspace from client vault
+            const restored = await restoreServerSessionFromVault();
+            if (restored) {
+              setUser(restored.user);
+              setNotifSettings(restored.notificationSettings);
+              return;
+            }
+          }
         }
 
         if (isDemoModeActive()) {
@@ -169,15 +199,20 @@ export default function App() {
           setUser(res.user);
           setNotifSettings(res.notificationSettings);
         } else {
+          setAuthToken(null);
           setAuthMode(null);
+          setPersistedActiveEmail(null);
           clearStoreCache();
           setUser(null);
         }
       } catch (err) {
         console.error('Auth restore error:', err);
+        setAuthToken(null);
         setAuthMode(null);
+        setPersistedActiveEmail(null);
         setUser(null);
       } finally {
+        bootDoneRef.current = true;
         setBooting(false);
       }
     });
@@ -227,6 +262,104 @@ export default function App() {
     setRefreshKey((k) => k + 1);
   }, []);
 
+  // Real-time cross-device sync (Cloud Firestore onSnapshot OR Server SSE stream)
+  useEffect(() => {
+    if (!user) return;
+    const mode = getAuthMode();
+
+    if (mode === 'firebase' && auth.currentUser?.uid) {
+      const uid = auth.currentUser.uid;
+      const unsubFirebase = subscribeFirebaseWorkspace(uid, (snapshot) => {
+        setUser(snapshot.user);
+        setNotifSettings(snapshot.notificationSettings);
+        triggerRefresh();
+      });
+      let activeRefresh = true;
+      const onVisibilityOrFocus = () => {
+        if (document.visibilityState !== 'visible' || auth.currentUser?.uid !== uid) return;
+        const now = Date.now();
+        if (now - lastForegroundSyncRef.current < 4000) return;
+        lastForegroundSyncRef.current = now;
+        void ensureFirebaseUserWorkspace(auth.currentUser, true)
+          .then((ws) => {
+            if (!activeRefresh) return;
+            setUser(ws.user);
+            setNotifSettings(ws.notificationSettings);
+            triggerRefresh();
+          })
+          .catch(() => {});
+      };
+      window.addEventListener('focus', onVisibilityOrFocus);
+      window.addEventListener('online', onVisibilityOrFocus);
+      document.addEventListener('visibilitychange', onVisibilityOrFocus);
+      return () => {
+        activeRefresh = false;
+        unsubFirebase();
+        window.removeEventListener('focus', onVisibilityOrFocus);
+        window.removeEventListener('online', onVisibilityOrFocus);
+        document.removeEventListener('visibilitychange', onVisibilityOrFocus);
+      };
+    }
+
+    if (mode === 'server') {
+      return subscribeServerSyncEvents(() => {
+        apiFetch<{ user: UserProfile; notificationSettings: NotificationSettings }>('/api/auth/me')
+          .then((res) => {
+            setUser(res.user);
+            setNotifSettings(res.notificationSettings);
+            void syncServerWorkspaceSnapshot();
+            triggerRefresh();
+          })
+          .catch(() => {});
+      });
+    }
+
+    return undefined;
+  }, [user?.id, triggerRefresh]);
+
+  // Close profile menu when clicking anywhere outside or pressing Escape
+  useEffect(() => {
+    if (!profileMenuOpen) return;
+    const handlePointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (profileMenuRef.current && target && !profileMenuRef.current.contains(target)) {
+        setProfileMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setProfileMenuOpen(false);
+      }
+    };
+    document.addEventListener('pointerdown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [profileMenuOpen]);
+
+  const handleHeaderAvatarSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setAvatarUploading(true);
+    try {
+      const avatarUrl = await compressAvatarForStorage(file);
+      const res = await apiFetch<{ user: UserProfile }>('/api/profile', {
+        method: 'PATCH',
+        body: JSON.stringify({ avatarUrl }),
+      });
+      setUser(res.user);
+      setProfileMenuOpen(false);
+      showToast('Profile photo updated.');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to upload profile photo.');
+    } finally {
+      setAvatarUploading(false);
+    }
+  };
+
   const handleUpdateMonthlyBudget = async (newAmount: number) => {
     setBudgetSaving(true);
     try {
@@ -259,6 +392,7 @@ export default function App() {
     }
     setAuthToken(null);
     setAuthMode(null);
+    setPersistedActiveEmail(null);
     deactivateDemoMode();
     clearStoreCache();
     if (auth.currentUser) {
@@ -528,39 +662,92 @@ export default function App() {
               )}
             </button>
 
-            <div className="relative">
+            <div ref={profileMenuRef} className="relative">
               <button
                 type="button"
+                aria-haspopup="menu"
+                aria-expanded={profileMenuOpen}
+                aria-label="Account menu"
                 onClick={() => setProfileMenuOpen((o) => !o)}
                 className="flex items-center gap-2 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-semibold text-slate-800 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:text-slate-100 dark:hover:bg-slate-800"
               >
-                <span className="flex h-6 w-6 items-center justify-center rounded-md bg-emerald-600 text-[11px] font-bold text-white">
-                  {user.name.charAt(0).toUpperCase()}
-                </span>
+                {user.avatarUrl ? (
+                  <img
+                    src={user.avatarUrl}
+                    alt={user.name}
+                    referrerPolicy="no-referrer"
+                    className="h-6 w-6 rounded-md object-cover"
+                  />
+                ) : (
+                  <span className="flex h-6 w-6 items-center justify-center rounded-md bg-emerald-600 text-[11px] font-bold text-white">
+                    {user.name.charAt(0).toUpperCase()}
+                  </span>
+                )}
                 <span className="hidden md:inline max-w-28 truncate">{user.name}</span>
               </button>
 
+              <input
+                ref={headerAvatarInputRef}
+                type="file"
+                accept="image/*"
+                onChange={handleHeaderAvatarSelected}
+                className="hidden"
+              />
+
               {profileMenuOpen && (
-                <div className="absolute right-0 mt-2 w-52 rounded-xl border border-slate-200 bg-white p-1.5 shadow-lg dark:border-slate-700 dark:bg-slate-900">
-                  <div className="border-b border-slate-100 px-3 py-2 text-xs dark:border-slate-800">
-                    <div className="font-bold text-slate-900 dark:text-white truncate">
-                      {user.username ? `@${user.username}` : user.name}
+                <div
+                  role="menu"
+                  className="absolute right-0 mt-2 w-56 rounded-xl border border-slate-200 bg-white p-1.5 shadow-lg dark:border-slate-700 dark:bg-slate-900"
+                >
+                  <div className="flex items-center gap-2.5 border-b border-slate-100 px-3 py-2 text-xs dark:border-slate-800">
+                    {user.avatarUrl ? (
+                      <img
+                        src={user.avatarUrl}
+                        alt={user.name}
+                        referrerPolicy="no-referrer"
+                        className="h-9 w-9 shrink-0 rounded-lg object-cover border border-slate-200 dark:border-slate-700"
+                      />
+                    ) : (
+                      <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-emerald-600 text-xs font-bold text-white">
+                        {user.name.charAt(0).toUpperCase()}
+                      </span>
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <div className="font-bold text-slate-900 dark:text-white truncate">
+                        {user.username ? `@${user.username}` : user.name}
+                      </div>
+                      <div className="truncate text-[11px] text-slate-400">{user.email}</div>
                     </div>
-                    <div className="truncate text-[11px] text-slate-400">{user.email}</div>
                   </div>
                   <button
                     type="button"
+                    role="menuitem"
+                    disabled={avatarUploading}
+                    onClick={() => headerAvatarInputRef.current?.click()}
+                    className="mt-1 flex w-full items-center gap-2 rounded-lg px-3 py-2 text-xs text-slate-700 hover:bg-slate-100 disabled:opacity-60 dark:text-slate-200 dark:hover:bg-slate-800"
+                  >
+                    <Camera className="h-3.5 w-3.5 text-emerald-600" />
+                    {avatarUploading
+                      ? 'Uploading Photo...'
+                      : user.avatarUrl
+                        ? 'Change Profile Photo'
+                        : 'Upload Profile Photo'}
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
                     onClick={() => {
                       setSection('settings');
                       setProfileMenuOpen(false);
                     }}
-                    className="mt-1 flex w-full items-center gap-2 rounded-lg px-3 py-2 text-xs text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
+                    className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-xs text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
                   >
                     <Settings className="h-3.5 w-3.5" />
                     Profile &amp; Settings
                   </button>
                   <button
                     type="button"
+                    role="menuitem"
                     onClick={() => {
                       setAccountModalOpen(true);
                       setProfileMenuOpen(false);
@@ -572,6 +759,7 @@ export default function App() {
                   </button>
                   <button
                     type="button"
+                    role="menuitem"
                     onClick={handleLogout}
                     className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-xs text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/30"
                   >
@@ -707,6 +895,7 @@ export default function App() {
               onAccountDeleted={() => {
                 setAuthToken(null);
                 setAuthMode(null);
+                setPersistedActiveEmail(null);
                 deactivateDemoMode();
                 clearStoreCache();
                 setProfileMenuOpen(false);

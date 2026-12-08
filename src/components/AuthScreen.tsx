@@ -20,7 +20,13 @@ import {
   Wallet,
 } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
-import { apiFetch, setAuthMode, setAuthToken } from '../lib/api';
+import {
+  apiFetch,
+  restoreWorkspaceViaVault,
+  setAuthMode,
+  setAuthToken,
+  syncServerWorkspaceSnapshot,
+} from '../lib/api';
 import { auth, googleProvider } from '../lib/firebase';
 import {
   activateDemoMode,
@@ -28,6 +34,12 @@ import {
   deactivateDemoMode,
   ensureFirebaseUserWorkspace,
 } from '../lib/firestoreStore';
+import {
+  findVaultAccount,
+  setPersistedActiveEmail,
+  updateVaultCredentials,
+  verifySaltedVerifier,
+} from '../lib/localVault';
 import type { UserProfile } from '../types';
 
 interface AuthScreenProps {
@@ -98,16 +110,59 @@ export function AuthScreen({ onSuccess, embedded = false }: AuthScreenProps) {
     setLoading('form');
     try {
       await clearOtherProvidersForServer();
-      const res = await apiFetch<{ token: string; user: UserProfile }>('/api/auth/login', {
-        method: 'POST',
-        body: JSON.stringify({
-          identifier: loginIdentifier.trim(),
-          password: loginPassword,
-        }),
-      });
-      setAuthToken(res.token || null);
-      setAuthMode('server');
-      onSuccess(res.user);
+      const identifier = loginIdentifier.trim();
+      try {
+        const res = await apiFetch<{ token: string; user: UserProfile }>('/api/auth/login', {
+          method: 'POST',
+          body: JSON.stringify({
+            identifier,
+            password: loginPassword,
+          }),
+        });
+        setAuthToken(res.token || null);
+        setAuthMode('server');
+        setPersistedActiveEmail(res.user.email);
+        await syncServerWorkspaceSnapshot({ password: loginPassword });
+        onSuccess(res.user);
+        return;
+      } catch (primaryErr) {
+        // Fallback: check local persistent vault if container DB restarted
+        const vaultAcc = await findVaultAccount(identifier);
+        const matchesVault = vaultAcc?.passwordVerifier
+          ? await verifySaltedVerifier(loginPassword, vaultAcc.passwordVerifier)
+          : false;
+
+        if (!vaultAcc || !matchesVault || !vaultAcc.passwordVerifier) {
+          throw primaryErr;
+        }
+
+        // Case 1: Account was auto-restored on boot with needs_password_rebind = 1
+        try {
+          const rebound = await apiFetch<{ token: string; user: UserProfile }>('/api/auth/login', {
+            method: 'POST',
+            body: JSON.stringify({
+              identifier,
+              password: loginPassword,
+              vaultVerifierSecret: vaultAcc.passwordVerifier.hash,
+            }),
+          });
+          setAuthToken(rebound.token || null);
+          setAuthMode('server');
+          setPersistedActiveEmail(rebound.user.email);
+          await syncServerWorkspaceSnapshot({ password: loginPassword });
+          onSuccess(rebound.user);
+          return;
+        } catch {
+          // Case 2: Account was wiped from server DB; restore snapshot & receipts & log in
+          const restored = await restoreWorkspaceViaVault({
+            vaultAcc,
+            password: loginPassword,
+            pinVerifierSecret: vaultAcc.recoveryPinVerifier?.hash,
+          });
+          onSuccess(restored.user);
+          return;
+        }
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Sign-in failed.');
     } finally {
@@ -158,6 +213,11 @@ export function AuthScreen({ onSuccess, embedded = false }: AuthScreenProps) {
       });
       setAuthToken(res.token || null);
       setAuthMode('server');
+      setPersistedActiveEmail(res.user.email);
+      await syncServerWorkspaceSnapshot({
+        password: regPassword,
+        recoveryPin: regRecoveryPin.trim(),
+      });
       onSuccess(res.user);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Registration failed.');
@@ -181,18 +241,69 @@ export function AuthScreen({ onSuccess, embedded = false }: AuthScreenProps) {
 
     setLoading('form');
     try {
-      const res = await apiFetch<{ verified: boolean; resetToken: string; message: string }>(
-        '/api/auth/forgot-password',
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            identifier: forgotIdentifier.trim(),
-            recoveryPin: forgotPin.trim(),
-          }),
+      const identifier = forgotIdentifier.trim();
+      const pin = forgotPin.trim();
+      try {
+        const res = await apiFetch<{ verified: boolean; resetToken: string; message: string }>(
+          '/api/auth/forgot-password',
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              identifier,
+              recoveryPin: pin,
+            }),
+          }
+        );
+        setResetToken(res.resetToken);
+        setInfoMsg(res.message);
+        return;
+      } catch (primaryErr) {
+        const vaultAcc = await findVaultAccount(identifier);
+        const matchesPin = vaultAcc?.recoveryPinVerifier
+          ? await verifySaltedVerifier(pin, vaultAcc.recoveryPinVerifier)
+          : false;
+        if (!vaultAcc || !matchesPin || !vaultAcc.recoveryPinVerifier) {
+          throw primaryErr;
         }
-      );
-      setResetToken(res.resetToken);
-      setInfoMsg(res.message);
+
+        // Case 1: Account already exists with needs_pin_rebind = 1
+        try {
+          const rebound = await apiFetch<{ verified: boolean; resetToken: string; message: string }>(
+            '/api/auth/forgot-password',
+            {
+              method: 'POST',
+              body: JSON.stringify({
+                identifier,
+                recoveryPin: pin,
+                pinVerifierSecret: vaultAcc.recoveryPinVerifier.hash,
+              }),
+            }
+          );
+          setResetToken(rebound.resetToken);
+          setInfoMsg(rebound.message);
+          return;
+        } catch {
+          // Case 2: Account wiped from server DB; restore snapshot & receipts first, then verify PIN
+          await restoreWorkspaceViaVault({
+            vaultAcc,
+            recoveryPin: pin,
+            vaultVerifierSecret: vaultAcc.passwordVerifier?.hash,
+          });
+          const res = await apiFetch<{ verified: boolean; resetToken: string; message: string }>(
+            '/api/auth/forgot-password',
+            {
+              method: 'POST',
+              body: JSON.stringify({
+                identifier,
+                recoveryPin: pin,
+              }),
+            }
+          );
+          setResetToken(res.resetToken);
+          setInfoMsg(res.message);
+          return;
+        }
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Verification failed.');
     } finally {
@@ -226,6 +337,7 @@ export function AuthScreen({ onSuccess, embedded = false }: AuthScreenProps) {
           newPassword: resetNewPwd,
         }),
       });
+      await updateVaultCredentials(forgotIdentifier.trim(), { password: resetNewPwd });
       setLoginIdentifier(forgotIdentifier.trim());
       setLoginPassword('');
       switchTab('login');
@@ -276,7 +388,7 @@ export function AuthScreen({ onSuccess, embedded = false }: AuthScreenProps) {
         await signOut(auth).catch(() => {});
       }
       setAuthMode('demo');
-      const demoUser = activateDemoMode();
+      const demoUser = await activateDemoMode();
       onSuccess(demoUser);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to open demo account.');

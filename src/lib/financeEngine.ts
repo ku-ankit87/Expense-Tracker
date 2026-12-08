@@ -25,6 +25,8 @@ export interface StoredTransaction {
   category_id: string;
   payment_method_id: string;
   notes: string;
+  photo_id?: string | null;
+  has_photo?: boolean;
   is_refund: number;
   created_at?: string;
 }
@@ -108,6 +110,7 @@ export interface WorkspaceState {
   assets: StoredAssetLiability[];
   liabilities: StoredAssetLiability[];
   notifications: NotificationItem[];
+  transactionPhotos?: Record<string, { fileName: string; mimeType?: string; dataUrl: string }>;
 }
 
 export interface InsightsSnapshot {
@@ -349,6 +352,8 @@ export function joinTransactions(state: WorkspaceState): TransactionItem[] {
       category_color: cat?.color || '#64748B',
       payment_method_name: pm?.name || 'Cash',
       notes: t.notes || '',
+      photo_id: t.photo_id ?? null,
+      has_photo: Boolean(t.has_photo || t.photo_id),
       is_refund: t.is_refund ? 1 : 0,
     };
   });

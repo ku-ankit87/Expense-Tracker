@@ -1,7 +1,8 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   AtSign,
+  Camera,
   CloudCheck,
   Database,
   Download,
@@ -13,9 +14,18 @@ import {
   ShieldCheck,
   Trash2,
   Upload,
+  X,
 } from 'lucide-react';
 import { apiFetch, getAuthMode } from '../lib/api';
 import { auth } from '../lib/firebase';
+import { compressAvatarForStorage } from '../lib/imageUtils';
+import {
+  findVaultAccount,
+  removeVaultAccount,
+  setPersistedActiveEmail,
+  updateVaultCredentials,
+  verifySaltedVerifier,
+} from '../lib/localVault';
 import type {
   CategoryItem,
   NotificationSettings,
@@ -66,19 +76,87 @@ export function SettingsPage({
   const [deletePassword, setDeletePassword] = useState('');
   const [deleteConfirmText, setDeleteConfirmText] = useState('');
   const [deletingAccount, setDeletingAccount] = useState(false);
+  const [avatarSaving, setAvatarSaving] = useState(false);
   const importInputRef = useRef<HTMLInputElement | null>(null);
+  const avatarInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    setProfileForm({
+      name: user.name,
+      username: user.username || '',
+      openingBalance: String(user.openingBalance),
+      dailyLimit: String(user.dailyLimit),
+      currency: user.currency,
+      dateFormat: user.date_format,
+      theme: user.theme,
+    });
+  }, [
+    user.name,
+    user.username,
+    user.openingBalance,
+    user.dailyLimit,
+    user.currency,
+    user.date_format,
+    user.theme,
+  ]);
 
   const authMode = getAuthMode();
   const isCloudAccount = authMode === 'firebase' || Boolean(auth.currentUser);
   const isServerAccount = authMode === 'server' || user.authProvider === 'password';
 
+  const handleAvatarUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setAvatarSaving(true);
+    try {
+      const avatarUrl = await compressAvatarForStorage(file);
+      const res = await apiFetch<{ user: UserProfile }>('/api/profile', {
+        method: 'PATCH',
+        body: JSON.stringify({ avatarUrl }),
+      });
+      onProfileUpdated(res.user);
+      onToast('Profile photo updated.');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Unable to upload profile photo.');
+    } finally {
+      setAvatarSaving(false);
+    }
+  };
+
+  const handleRemoveAvatar = async () => {
+    setAvatarSaving(true);
+    try {
+      const res = await apiFetch<{ user: UserProfile }>('/api/profile', {
+        method: 'PATCH',
+        body: JSON.stringify({ avatarUrl: null }),
+      });
+      onProfileUpdated(res.user);
+      onToast('Profile photo removed.');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Unable to remove profile photo.');
+    } finally {
+      setAvatarSaving(false);
+    }
+  };
+
   const handleChangePassword = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
+      const vaultAcc = await findVaultAccount(user.email);
+      const matchesVault =
+        vaultAcc?.passwordVerifier &&
+        (await verifySaltedVerifier(pwdForm.currentPassword, vaultAcc.passwordVerifier));
       const res = await apiFetch<{ message: string }>('/api/profile/change-password', {
         method: 'POST',
-        body: JSON.stringify(pwdForm),
+        body: JSON.stringify({
+          ...pwdForm,
+          ...(matchesVault && vaultAcc?.passwordVerifier
+            ? { vaultVerifierSecret: vaultAcc.passwordVerifier.hash }
+            : {}),
+        }),
       });
+      await updateVaultCredentials(user.email, { password: pwdForm.newPassword });
       setPwdForm({ currentPassword: '', newPassword: '' });
       onToast(res.message || 'Password updated.');
     } catch (err) {
@@ -89,10 +167,20 @@ export function SettingsPage({
   const handleUpdatePin = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
+      const vaultAcc = await findVaultAccount(user.email);
+      const matchesVault =
+        vaultAcc?.passwordVerifier &&
+        (await verifySaltedVerifier(pinForm.currentPassword, vaultAcc.passwordVerifier));
       const res = await apiFetch<{ message: string }>('/api/profile/recovery-pin', {
         method: 'POST',
-        body: JSON.stringify(pinForm),
+        body: JSON.stringify({
+          ...pinForm,
+          ...(matchesVault && vaultAcc?.passwordVerifier
+            ? { vaultVerifierSecret: vaultAcc.passwordVerifier.hash }
+            : {}),
+        }),
       });
+      await updateVaultCredentials(user.email, { recoveryPin: pinForm.recoveryPin.trim() });
       setPinForm({ currentPassword: '', recoveryPin: '' });
       onToast(res.message || 'Recovery PIN updated.');
     } catch (err) {
@@ -159,10 +247,22 @@ export function SettingsPage({
     }
     setDeletingAccount(true);
     try {
+      const vaultAcc = await findVaultAccount(user.email);
+      const matchesVault =
+        isServerAccount &&
+        vaultAcc?.passwordVerifier &&
+        (await verifySaltedVerifier(deletePassword, vaultAcc.passwordVerifier));
       await apiFetch('/api/account/delete', {
         method: 'POST',
-        body: JSON.stringify({ password: deletePassword }),
+        body: JSON.stringify({
+          password: deletePassword,
+          ...(matchesVault && vaultAcc?.passwordVerifier
+            ? { vaultVerifierSecret: vaultAcc.passwordVerifier.hash }
+            : {}),
+        }),
       });
+      await removeVaultAccount(user.email);
+      setPersistedActiveEmail(null);
       onAccountDeleted();
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Unable to delete account.');
@@ -268,6 +368,61 @@ export function SettingsPage({
           <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
             Profile &amp; Preferences
           </h2>
+
+          <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-slate-200/80 bg-slate-50/70 p-3.5 dark:border-slate-800 dark:bg-slate-800/40">
+            <div className="flex items-center gap-3">
+              {user.avatarUrl ? (
+                <img
+                  src={user.avatarUrl}
+                  alt={user.name}
+                  referrerPolicy="no-referrer"
+                  className="h-14 w-14 rounded-xl border border-slate-200 object-cover dark:border-slate-700"
+                />
+              ) : (
+                <span className="flex h-14 w-14 items-center justify-center rounded-xl bg-emerald-600 text-lg font-bold text-white">
+                  {user.name.charAt(0).toUpperCase()}
+                </span>
+              )}
+              <div>
+                <div className="text-xs font-semibold text-slate-900 dark:text-white">
+                  Profile Photo
+                </div>
+                <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                  Saved permanently &amp; synced across phone and laptop
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <input
+                ref={avatarInputRef}
+                type="file"
+                accept="image/*"
+                onChange={handleAvatarUpload}
+                className="hidden"
+              />
+              <button
+                type="button"
+                disabled={avatarSaving}
+                onClick={() => avatarInputRef.current?.click()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:hover:bg-slate-800"
+              >
+                <Camera className="h-3.5 w-3.5 text-emerald-600" />
+                {avatarSaving ? 'Saving...' : user.avatarUrl ? 'Change Photo' : 'Upload Photo'}
+              </button>
+              {user.avatarUrl && (
+                <button
+                  type="button"
+                  disabled={avatarSaving}
+                  onClick={handleRemoveAvatar}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-red-600 hover:bg-red-50 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-900 dark:text-red-400 dark:hover:bg-red-950/30"
+                >
+                  <X className="h-3.5 w-3.5" />
+                  Remove
+                </button>
+              )}
+            </div>
+          </div>
 
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <div>
@@ -415,10 +570,10 @@ export function SettingsPage({
                   <CloudCheck className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
                   <div>
                     <div className="font-semibold text-slate-900 dark:text-white">
-                      Google Cloud Sync Active
+                      Google Cloud Live Sync Active
                     </div>
                     <p className="mt-0.5 text-slate-600 dark:text-slate-300">
-                      Signed in as {user.email}. All transactions, budgets, goals, and settings are automatically saved to your cloud workspace.
+                      Signed in as {user.email}. Changes made on your phone or laptop sync live in real time across every device with permanent cloud storage.
                     </p>
                   </div>
                 </>
@@ -427,10 +582,10 @@ export function SettingsPage({
                   <Database className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
                   <div>
                     <div className="font-semibold text-slate-900 dark:text-white">
-                      Account Sync &amp; Session Active
+                      Live Multi-Device Sync Active
                     </div>
                     <p className="mt-0.5 text-slate-600 dark:text-slate-300">
-                      Signed in as {user.username ? `@${user.username} (${user.email})` : user.email}. Progress &amp; login stay saved when you close or reopen the app.
+                      Signed in as {user.username ? `@${user.username} (${user.email})` : user.email}. Changes update automatically across open devices without duplicating data.
                     </p>
                   </div>
                 </>
@@ -442,7 +597,7 @@ export function SettingsPage({
                       Local Demo Persistence Active
                     </div>
                     <p className="mt-0.5 text-slate-600 dark:text-slate-300">
-                      Changes in the Demo Account are saved in this browser. Sign up with email &amp; username from the account menu anytime.
+                      Changes in the Demo Account are saved in this browser. Sign up or connect Google for live cross-device sync.
                     </p>
                   </div>
                 </>

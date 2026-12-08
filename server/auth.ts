@@ -14,6 +14,7 @@ export interface AuthUser {
   date_format: string;
   theme: 'light' | 'dark';
   daily_limit_paise: number;
+  avatar_data_url: string | null;
   has_recovery_pin: boolean;
 }
 
@@ -168,7 +169,7 @@ export function requireAuth(req: AuthedRequest, res: Response, next: NextFunctio
   const tokenHash = hashToken(rawToken);
   const session = db
     .prepare(
-      `SELECT s.user_id, s.expires_at, u.id, u.name, u.username, u.email, u.opening_balance_paise, u.currency, u.date_format, u.theme, u.daily_limit_paise,
+      `SELECT s.user_id, s.expires_at, u.id, u.name, u.username, u.email, u.opening_balance_paise, u.currency, u.date_format, u.theme, u.daily_limit_paise, u.avatar_data_url,
               CASE WHEN u.recovery_pin_hash IS NOT NULL THEN 1 ELSE 0 END AS has_pin
        FROM sessions s
        JOIN users u ON u.id = s.user_id
@@ -200,6 +201,7 @@ export function requireAuth(req: AuthedRequest, res: Response, next: NextFunctio
     date_format: session.date_format,
     theme: session.theme,
     daily_limit_paise: session.daily_limit_paise,
+    avatar_data_url: session.avatar_data_url ?? null,
     has_recovery_pin: Boolean(session.has_pin),
   };
   req.authTokenHash = tokenHash;

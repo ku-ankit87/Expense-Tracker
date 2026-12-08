@@ -61,7 +61,7 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'uid', 'name', 'username', 'email', 'openingBalance', 'currency', 'dateFormat',
-          'theme', 'dailyLimit', 'notifyBudget80', 'notifyBudgetExceeded',
+          'theme', 'dailyLimit', 'avatarUrl', 'notifyBudget80', 'notifyBudgetExceeded',
           'notifyUpcomingBills', 'notifyDailyLimit', 'notifyUnusualSpend',
           'notifyGoalProgress', 'seededDefaults', 'createdAt', 'updatedAt'
         ])
@@ -74,6 +74,7 @@ service cloud.firestore {
         && data.dateFormat in ['DD/MM/YYYY', 'MM/DD/YYYY', 'YYYY-MM-DD']
         && data.theme in ['light', 'dark']
         && data.dailyLimit is number && data.dailyLimit >= 0 && data.dailyLimit <= 100000000
+        && (!('avatarUrl' in data) || data.avatarUrl == null || (data.avatarUrl is string && data.avatarUrl.size() >= 20 && data.avatarUrl.size() <= 180000 && data.avatarUrl.matches('^data:image/(jpeg|png|webp|gif);base64,[A-Za-z0-9+/=]+$')))
         && data.notifyBudget80 is bool
         && data.notifyBudgetExceeded is bool
         && data.notifyUpcomingBills is bool
@@ -111,7 +112,7 @@ service cloud.firestore {
 
     function isValidTransaction(data, userId) {
       return data.keys().hasAll(['userId', 'type', 'title', 'amount', 'txDate', 'categoryId', 'paymentMethodId', 'notes', 'isRefund', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['userId', 'type', 'title', 'amount', 'txDate', 'txTime', 'categoryId', 'paymentMethodId', 'notes', 'isRefund', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'type', 'title', 'amount', 'txDate', 'txTime', 'categoryId', 'paymentMethodId', 'notes', 'photoId', 'isRefund', 'createdAt', 'updatedAt'])
         && data.userId is string && data.userId == userId && data.userId == request.auth.uid
         && data.type in ['expense', 'income']
         && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
@@ -121,7 +122,20 @@ service cloud.firestore {
         && isValidId(data.categoryId)
         && isValidId(data.paymentMethodId)
         && data.notes is string && data.notes.size() <= 500
+        && (!('photoId' in data) || data.photoId == null || isValidId(data.photoId))
         && data.isRefund is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTransactionPhoto(data, userId) {
+      return data.keys().hasAll(['userId', 'fileName', 'mimeType', 'dataUrl', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'fileName', 'mimeType', 'dataUrl', 'createdAt', 'updatedAt'])
+        && data.userId is string && data.userId == userId && data.userId == request.auth.uid
+        && data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 160
+        && data.mimeType in ['image/jpeg', 'image/png', 'image/webp', 'image/gif']
+        && data.dataUrl is string && data.dataUrl.size() >= 20 && data.dataUrl.size() <= 350000
+        && data.dataUrl.matches('^data:image/(jpeg|png|webp|gif);base64,[A-Za-z0-9+/=]+$')
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -254,7 +268,8 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'username', 'openingBalance', 'currency', 'dateFormat', 'theme', 'dailyLimit', 'updatedAt'])
+          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'username', 'avatarUrl', 'openingBalance', 'currency', 'dateFormat', 'theme', 'dailyLimit', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly(['avatarUrl', 'updatedAt'])
           || incoming().diff(existing()).affectedKeys().hasOnly(['notifyBudget80', 'notifyBudgetExceeded', 'notifyUpcomingBills', 'notifyDailyLimit', 'notifyUnusualSpend', 'notifyGoalProgress', 'updatedAt'])
           || incoming().diff(existing()).affectedKeys().hasOnly(['seededDefaults', 'updatedAt'])
           || incoming().diff(existing()).affectedKeys().hasOnly(['theme', 'updatedAt'])
@@ -301,8 +316,20 @@ service cloud.firestore {
           && isValidTransaction(incoming(), userId)
           && hasImmutableSubdocAudit(userId)
           && parentUserValid(userId)
-          && incoming().diff(existing()).affectedKeys().hasOnly(['type', 'title', 'amount', 'txDate', 'txTime', 'categoryId', 'paymentMethodId', 'notes', 'isRefund', 'updatedAt']);
+          && incoming().diff(existing()).affectedKeys().hasOnly(['type', 'title', 'amount', 'txDate', 'txTime', 'categoryId', 'paymentMethodId', 'notes', 'photoId', 'isRefund', 'updatedAt']);
         allow delete: if isOwner(userId) && isValidId(txId) && existing().userId == request.auth.uid && parentUserValid(userId);
+      }
+
+      match /transactionPhotos/{photoId} {
+        allow get: if isOwner(userId) && isValidId(photoId) && existing().userId == request.auth.uid;
+        allow list: if isOwner(userId) && resource.data.userId == request.auth.uid;
+        allow create: if isOwner(userId) && isValidId(photoId)
+          && isValidTransactionPhoto(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserValid(userId);
+        allow update: if false;
+        allow delete: if isOwner(userId) && isValidId(photoId) && existing().userId == request.auth.uid && parentUserValid(userId);
       }
 
       match /budgets/{budgetId} {

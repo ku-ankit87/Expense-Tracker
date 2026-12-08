@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -18,6 +19,7 @@ import {
   type AuthedRequest,
 } from './server/auth';
 import {
+  checkpointDatabase,
   closeDatabase,
   db,
   ensureDemoAccount,
@@ -48,7 +50,60 @@ ensureDemoAccount();
 
 const app = express();
 app.set('trust proxy', 1);
-app.use(express.json({ limit: '8mb' }));
+app.use(express.json({ limit: '50mb' }));
+
+const syncSubscribers = new Map<number, Set<express.Response>>();
+
+function bumpUserWorkspaceVersion(userId: number): number {
+  let nextVersion = 1;
+  try {
+    db.prepare(
+      `UPDATE users SET workspace_version = COALESCE(workspace_version, 1) + 1, updated_at = datetime('now') WHERE id = ?`
+    ).run(userId);
+    const row = db
+      .prepare(`SELECT COALESCE(workspace_version, 1) AS version FROM users WHERE id = ?`)
+      .get(userId) as { version: number } | undefined;
+    nextVersion = Number(row?.version ?? 1);
+  } catch {
+    // ignore if user was just deleted
+  }
+  checkpointDatabase();
+
+  const subs = syncSubscribers.get(userId);
+  if (subs && subs.size > 0) {
+    const payload = `event: sync\ndata: ${JSON.stringify({ version: nextVersion })}\n\n`;
+    for (const clientRes of subs) {
+      try {
+        clientRes.write(payload);
+      } catch {
+        subs.delete(clientRes);
+      }
+    }
+  }
+  return nextVersion;
+}
+
+const SKIP_VERSION_BUMP_PATHS = new Set([
+  '/api/auth/logout',
+  '/api/insights',
+  '/api/receipts/scan',
+  '/api/account/delete',
+]);
+
+app.use('/api', (req, res, next) => {
+  if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) {
+    next();
+    return;
+  }
+  res.on('finish', () => {
+    const uid = (req as AuthedRequest).user?.id;
+    if (!uid || res.statusCode >= 400 || SKIP_VERSION_BUMP_PATHS.has(req.path)) {
+      return;
+    }
+    bumpUserWorkspaceVersion(uid);
+  });
+  next();
+});
 
 function parsePositiveRupees(val: unknown): number | null {
   const n = Number(val);
@@ -66,6 +121,50 @@ function isValidIsoDate(val: unknown): val is string {
   return typeof val === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(val);
 }
 
+function parseValidPhotoUpload(
+  photoDataUrl: unknown,
+  photoFileName: unknown
+): { dataUrl: string; mimeType: string; fileName: string } | null {
+  if (typeof photoDataUrl !== 'string' || !photoDataUrl.trim()) return null;
+  const trimmed = photoDataUrl.trim();
+  const match = trimmed.match(/^data:(image\/(?:jpeg|jpg|png|webp|gif));base64,([A-Za-z0-9+/=]+)$/i);
+  if (!match) {
+    throw new Error('Transaction photo must be a valid JPG, PNG, WEBP, or GIF image.');
+  }
+  const mimeType = match[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : match[1].toLowerCase();
+  const approxBytes = Math.ceil((match[2].length * 3) / 4);
+  if (approxBytes > 600 * 1024) {
+    throw new Error('Transaction photo is too large. Please choose a smaller image.');
+  }
+  const cleanName =
+    typeof photoFileName === 'string' && photoFileName.trim()
+      ? path.basename(photoFileName.trim()).slice(0, 160)
+      : 'transaction-photo.jpg';
+  return {
+    dataUrl: `data:${mimeType};base64,${match[2]}`,
+    mimeType,
+    fileName: cleanName,
+  };
+}
+
+function parseValidAvatarUpload(avatarDataUrl: unknown): string | null {
+  if (avatarDataUrl === null || avatarDataUrl === '') return null;
+  if (typeof avatarDataUrl !== 'string') {
+    throw new Error('Profile photo must be a valid JPG, PNG, WEBP, or GIF image.');
+  }
+  const trimmed = avatarDataUrl.trim();
+  const match = trimmed.match(/^data:(image\/(?:jpeg|jpg|png|webp|gif));base64,([A-Za-z0-9+/=]+)$/i);
+  if (!match) {
+    throw new Error('Profile photo must be a valid JPG, PNG, WEBP, or GIF image.');
+  }
+  const mimeType = match[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : match[1].toLowerCase();
+  const normalized = `data:${mimeType};base64,${match[2]}`;
+  if (normalized.length > 180000) {
+    throw new Error('Profile photo is too large. Please choose a smaller image.');
+  }
+  return normalized;
+}
+
 function formatServerUser(row: Record<string, unknown>) {
   return {
     id: String(row.id),
@@ -77,6 +176,8 @@ function formatServerUser(row: Record<string, unknown>) {
     date_format: String(row.date_format || 'DD/MM/YYYY'),
     theme: row.theme === 'dark' ? 'dark' : 'light',
     dailyLimit: paiseToRupees(Number(row.daily_limit_paise || 150000)),
+    avatarUrl:
+      typeof row.avatar_data_url === 'string' && row.avatar_data_url ? row.avatar_data_url : null,
     authProvider: 'password' as const,
     hasRecoveryPin: Boolean(row.has_recovery_pin ?? row.has_pin),
   };
@@ -161,11 +262,13 @@ app.post('/api/auth/register', (req, res) => {
 
   const user = db
     .prepare(
-      `SELECT id, name, username, email, opening_balance_paise, currency, date_format, theme, daily_limit_paise,
+      `SELECT id, name, username, email, opening_balance_paise, currency, date_format, theme, daily_limit_paise, avatar_data_url,
               CASE WHEN recovery_pin_hash IS NOT NULL THEN 1 ELSE 0 END AS has_pin
        FROM users WHERE id = ?`
     )
     .get(userId) as Record<string, unknown>;
+
+  checkpointDatabase();
 
   const { token } = createSession(userId);
   setSessionCookie(res, token);
@@ -176,7 +279,7 @@ app.post('/api/auth/register', (req, res) => {
 });
 
 app.post('/api/auth/login', (req, res) => {
-  const { identifier, email, password } = req.body ?? {};
+  const { identifier, email, password, vaultVerifierSecret } = req.body ?? {};
   const rawLogin = typeof identifier === 'string' ? identifier : email;
   if (typeof rawLogin !== 'string' || !rawLogin.trim() || typeof password !== 'string') {
     res.status(400).json({ error: 'Email/username and password are required.' });
@@ -192,15 +295,42 @@ app.post('/api/auth/login', (req, res) => {
 
   const row = db
     .prepare(
-      `SELECT id, name, username, email, password_hash, opening_balance_paise, currency, date_format, theme, daily_limit_paise,
-              CASE WHEN recovery_pin_hash IS NOT NULL THEN 1 ELSE 0 END AS has_pin
+      `SELECT id, name, username, email, password_hash, needs_password_rebind, vault_verifier_hash,
+              opening_balance_paise, currency, date_format, theme, daily_limit_paise, avatar_data_url,
+              CASE WHEN recovery_pin_hash IS NOT NULL OR needs_pin_rebind = 1 THEN 1 ELSE 0 END AS has_pin
        FROM users WHERE email = ? OR username = ?`
     )
     .get(cleanLogin, cleanLogin) as
-    | (Record<string, unknown> & { id: number; password_hash: string })
+    | (Record<string, unknown> & {
+        id: number;
+        password_hash: string;
+        needs_password_rebind: number;
+        vault_verifier_hash: string | null;
+      })
     | undefined;
 
-  if (!row || !verifyPassword(password, row.password_hash)) {
+  let passwordValid = Boolean(row && verifyPassword(password, row.password_hash));
+
+  if (
+    !passwordValid &&
+    row &&
+    row.needs_password_rebind === 1 &&
+    row.vault_verifier_hash &&
+    typeof vaultVerifierSecret === 'string' &&
+    vaultVerifierSecret.length >= 16
+  ) {
+    const incomingHash = crypto.createHash('sha256').update(vaultVerifierSecret).digest('hex');
+    const a = Buffer.from(incomingHash, 'hex');
+    const b = Buffer.from(row.vault_verifier_hash, 'hex');
+    if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
+      db.prepare(
+        `UPDATE users SET password_hash = ?, needs_password_rebind = 0, updated_at = datetime('now') WHERE id = ?`
+      ).run(hashPassword(password), row.id);
+      passwordValid = true;
+    }
+  }
+
+  if (!row || !passwordValid) {
     recordAuthFailure(rateKey);
     res.status(401).json({ error: 'Invalid email/username or password.' });
     return;
@@ -209,7 +339,12 @@ app.post('/api/auth/login', (req, res) => {
   clearAuthFailures(rateKey);
   const { token } = createSession(row.id);
   setSessionCookie(res, token);
-  const { password_hash: _ph, ...safeUser } = row;
+  const {
+    password_hash: _ph,
+    needs_password_rebind: _npr,
+    vault_verifier_hash: _vvh,
+    ...safeUser
+  } = row;
   res.json({
     token,
     user: formatServerUser(safeUser),
@@ -220,7 +355,7 @@ app.post('/api/auth/demo', (_req, res) => {
   const userId = ensureDemoAccount();
   const user = db
     .prepare(
-      `SELECT id, name, username, email, opening_balance_paise, currency, date_format, theme, daily_limit_paise,
+      `SELECT id, name, username, email, opening_balance_paise, currency, date_format, theme, daily_limit_paise, avatar_data_url,
               CASE WHEN recovery_pin_hash IS NOT NULL THEN 1 ELSE 0 END AS has_pin
        FROM users WHERE id = ?`
     )
@@ -243,7 +378,7 @@ app.post('/api/auth/logout', requireAuth, (req: AuthedRequest, res) => {
 });
 
 app.post('/api/auth/forgot-password', (req, res) => {
-  const { identifier, email, recoveryPin } = req.body ?? {};
+  const { identifier, email, recoveryPin, pinVerifierSecret } = req.body ?? {};
   const rawLogin = typeof identifier === 'string' ? identifier : email;
   if (typeof rawLogin !== 'string' || !rawLogin.trim()) {
     res.status(400).json({ error: 'Email or username is required.' });
@@ -263,10 +398,40 @@ app.post('/api/auth/forgot-password', (req, res) => {
   }
 
   const user = db
-    .prepare(`SELECT id, recovery_pin_hash FROM users WHERE email = ? OR username = ?`)
-    .get(cleanLogin, cleanLogin) as { id: number; recovery_pin_hash: string | null } | undefined;
+    .prepare(
+      `SELECT id, recovery_pin_hash, needs_pin_rebind, pin_verifier_hash FROM users WHERE email = ? OR username = ?`
+    )
+    .get(cleanLogin, cleanLogin) as
+    | {
+        id: number;
+        recovery_pin_hash: string | null;
+        needs_pin_rebind: number;
+        pin_verifier_hash: string | null;
+      }
+    | undefined;
 
-  if (!user || !user.recovery_pin_hash || !verifyPassword(cleanPin, user.recovery_pin_hash)) {
+  let pinValid = Boolean(user && user.recovery_pin_hash && verifyPassword(cleanPin, user.recovery_pin_hash));
+
+  if (
+    !pinValid &&
+    user &&
+    user.needs_pin_rebind === 1 &&
+    user.pin_verifier_hash &&
+    typeof pinVerifierSecret === 'string' &&
+    pinVerifierSecret.length >= 16
+  ) {
+    const incomingHash = crypto.createHash('sha256').update(pinVerifierSecret).digest('hex');
+    const a = Buffer.from(incomingHash, 'hex');
+    const b = Buffer.from(user.pin_verifier_hash, 'hex');
+    if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
+      db.prepare(
+        `UPDATE users SET recovery_pin_hash = ?, needs_pin_rebind = 0, updated_at = datetime('now') WHERE id = ?`
+      ).run(hashPassword(cleanPin), user.id);
+      pinValid = true;
+    }
+  }
+
+  if (!user || !pinValid) {
     recordAuthFailure(rateKey);
     res.status(401).json({ error: 'Account or Recovery PIN does not match.' });
     return;
@@ -296,11 +461,11 @@ app.post('/api/auth/reset-password', (req, res) => {
     res.status(400).json({ error: 'Reset session expired or invalid. Verify your PIN again.' });
     return;
   }
-  db.prepare(`UPDATE users SET password_hash = ?, updated_at = datetime('now') WHERE id = ?`).run(
-    hashPassword(newPassword),
-    userId
-  );
+  db.prepare(
+    `UPDATE users SET password_hash = ?, needs_password_rebind = 0, vault_verifier_hash = NULL, updated_at = datetime('now') WHERE id = ?`
+  ).run(hashPassword(newPassword), userId);
   revokeAllUserSessions(userId);
+  checkpointDatabase();
   clearSessionCookie(res);
   res.json({ message: 'Password updated! Sign in with your new password.' });
 });
@@ -324,11 +489,58 @@ app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
   });
 });
 
+app.get('/api/sync/version', requireAuth, (req: AuthedRequest, res) => {
+  const row = db
+    .prepare(`SELECT COALESCE(workspace_version, 1) AS version FROM users WHERE id = ?`)
+    .get(req.user!.id) as { version: number } | undefined;
+  res.json({ version: Number(row?.version ?? 1) });
+});
+
+app.get('/api/sync/events', requireAuth, (req: AuthedRequest, res) => {
+  const userId = req.user!.id;
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+
+  const row = db
+    .prepare(`SELECT COALESCE(workspace_version, 1) AS version FROM users WHERE id = ?`)
+    .get(userId) as { version: number } | undefined;
+  res.write(`event: sync\ndata: ${JSON.stringify({ version: Number(row?.version ?? 1) })}\n\n`);
+
+  let set = syncSubscribers.get(userId);
+  if (!set) {
+    set = new Set<express.Response>();
+    syncSubscribers.set(userId, set);
+  }
+  set.add(res);
+
+  const heartbeat = setInterval(() => {
+    try {
+      res.write(`: ping\n\n`);
+    } catch {
+      clearInterval(heartbeat);
+    }
+  }, 25000);
+
+  req.on('close', () => {
+    clearInterval(heartbeat);
+    const currentSet = syncSubscribers.get(userId);
+    if (currentSet) {
+      currentSet.delete(res);
+      if (currentSet.size === 0) {
+        syncSubscribers.delete(userId);
+      }
+    }
+  });
+});
+
 // ---------------- PROFILE & SETTINGS ----------------
 
 app.patch('/api/profile', requireAuth, (req: AuthedRequest, res) => {
   const userId = req.user!.id;
-  const { name, username, openingBalance, currency, dateFormat, theme, dailyLimit } =
+  const { name, username, openingBalance, currency, dateFormat, theme, dailyLimit, avatarUrl } =
     req.body ?? {};
 
   const updates: string[] = [];
@@ -390,6 +602,16 @@ app.patch('/api/profile', requireAuth, (req: AuthedRequest, res) => {
       userId
     );
   }
+  if (avatarUrl !== undefined) {
+    try {
+      const cleanAvatar = parseValidAvatarUpload(avatarUrl);
+      updates.push('avatar_data_url = ?');
+      params.push(cleanAvatar);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid profile photo.' });
+      return;
+    }
+  }
 
   if (updates.length > 0) {
     updates.push(`updated_at = datetime('now')`);
@@ -399,7 +621,7 @@ app.patch('/api/profile', requireAuth, (req: AuthedRequest, res) => {
 
   const updated = db
     .prepare(
-      `SELECT id, name, username, email, opening_balance_paise, currency, date_format, theme, daily_limit_paise,
+      `SELECT id, name, username, email, opening_balance_paise, currency, date_format, theme, daily_limit_paise, avatar_data_url,
               CASE WHEN recovery_pin_hash IS NOT NULL THEN 1 ELSE 0 END AS has_pin
        FROM users WHERE id = ?`
     )
@@ -412,7 +634,7 @@ app.patch('/api/profile', requireAuth, (req: AuthedRequest, res) => {
 
 app.post('/api/profile/change-password', requireAuth, (req: AuthedRequest, res) => {
   const userId = req.user!.id;
-  const { currentPassword, newPassword } = req.body ?? {};
+  const { currentPassword, newPassword, vaultVerifierSecret } = req.body ?? {};
   if (typeof currentPassword !== 'string' || typeof newPassword !== 'string') {
     res.status(400).json({ error: 'Both current and new password are required.' });
     return;
@@ -421,23 +643,41 @@ app.post('/api/profile/change-password', requireAuth, (req: AuthedRequest, res) 
     res.status(400).json({ error: 'New password must be at least 8 characters.' });
     return;
   }
-  const row = db.prepare(`SELECT password_hash FROM users WHERE id = ?`).get(userId) as {
-    password_hash: string;
-  };
-  if (!verifyPassword(currentPassword, row.password_hash)) {
+  const row = db
+    .prepare(`SELECT password_hash, needs_password_rebind, vault_verifier_hash FROM users WHERE id = ?`)
+    .get(userId) as {
+      password_hash: string;
+      needs_password_rebind: number;
+      vault_verifier_hash: string | null;
+    };
+  let valid = verifyPassword(currentPassword, row.password_hash);
+  if (
+    !valid &&
+    row.needs_password_rebind === 1 &&
+    row.vault_verifier_hash &&
+    typeof vaultVerifierSecret === 'string' &&
+    vaultVerifierSecret.length >= 16
+  ) {
+    const incomingHash = crypto.createHash('sha256').update(vaultVerifierSecret).digest('hex');
+    const a = Buffer.from(incomingHash, 'hex');
+    const b = Buffer.from(row.vault_verifier_hash, 'hex');
+    if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
+      valid = true;
+    }
+  }
+  if (!valid) {
     res.status(400).json({ error: 'Current password is incorrect.' });
     return;
   }
-  db.prepare(`UPDATE users SET password_hash = ?, updated_at = datetime('now') WHERE id = ?`).run(
-    hashPassword(newPassword),
-    userId
-  );
+  db.prepare(
+    `UPDATE users SET password_hash = ?, needs_password_rebind = 0, vault_verifier_hash = NULL, updated_at = datetime('now') WHERE id = ?`
+  ).run(hashPassword(newPassword), userId);
   res.json({ message: 'Password updated successfully.' });
 });
 
 app.post('/api/profile/recovery-pin', requireAuth, (req: AuthedRequest, res) => {
   const userId = req.user!.id;
-  const { currentPassword, recoveryPin } = req.body ?? {};
+  const { currentPassword, recoveryPin, vaultVerifierSecret } = req.body ?? {};
   if (typeof currentPassword !== 'string' || !currentPassword) {
     res.status(400).json({ error: 'Current password is required.' });
     return;
@@ -447,27 +687,54 @@ app.post('/api/profile/recovery-pin', requireAuth, (req: AuthedRequest, res) => 
     res.status(400).json({ error: 'Recovery PIN must be 4 to 6 digits.' });
     return;
   }
-  const row = db.prepare(`SELECT password_hash FROM users WHERE id = ?`).get(userId) as {
-    password_hash: string;
-  };
-  if (!verifyPassword(currentPassword, row.password_hash)) {
+  const row = db
+    .prepare(`SELECT password_hash, needs_password_rebind, vault_verifier_hash FROM users WHERE id = ?`)
+    .get(userId) as {
+      password_hash: string;
+      needs_password_rebind: number;
+      vault_verifier_hash: string | null;
+    };
+  let valid = verifyPassword(currentPassword, row.password_hash);
+  if (
+    !valid &&
+    row.needs_password_rebind === 1 &&
+    row.vault_verifier_hash &&
+    typeof vaultVerifierSecret === 'string' &&
+    vaultVerifierSecret.length >= 16
+  ) {
+    const incomingHash = crypto.createHash('sha256').update(vaultVerifierSecret).digest('hex');
+    const a = Buffer.from(incomingHash, 'hex');
+    const b = Buffer.from(row.vault_verifier_hash, 'hex');
+    if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
+      valid = true;
+    }
+  }
+  if (!valid) {
     res.status(400).json({ error: 'Current password is incorrect.' });
     return;
   }
-  db.prepare(`UPDATE users SET recovery_pin_hash = ?, updated_at = datetime('now') WHERE id = ?`).run(
-    hashPassword(cleanPin),
-    userId
-  );
+  db.prepare(
+    `UPDATE users SET recovery_pin_hash = ?, needs_pin_rebind = 0, pin_verifier_hash = NULL, updated_at = datetime('now') WHERE id = ?`
+  ).run(hashPassword(cleanPin), userId);
   res.json({ message: 'Recovery PIN updated.' });
 });
 
 app.post('/api/account/delete', requireAuth, (req: AuthedRequest, res) => {
   const userId = req.user!.id;
-  const { password } = req.body ?? {};
+  const { password, vaultVerifierSecret } = req.body ?? {};
 
   const row = db
-    .prepare(`SELECT email, password_hash FROM users WHERE id = ?`)
-    .get(userId) as { email: string; password_hash: string } | undefined;
+    .prepare(
+      `SELECT email, password_hash, needs_password_rebind, vault_verifier_hash FROM users WHERE id = ?`
+    )
+    .get(userId) as
+    | {
+        email: string;
+        password_hash: string;
+        needs_password_rebind: number;
+        vault_verifier_hash: string | null;
+      }
+    | undefined;
 
   if (!row) {
     res.status(404).json({ error: 'Account not found.' });
@@ -479,7 +746,23 @@ app.post('/api/account/delete', requireAuth, (req: AuthedRequest, res) => {
     return;
   }
 
-  if (typeof password !== 'string' || !password || !verifyPassword(password, row.password_hash)) {
+  let valid = typeof password === 'string' && Boolean(password) && verifyPassword(password, row.password_hash);
+  if (
+    !valid &&
+    row.needs_password_rebind === 1 &&
+    row.vault_verifier_hash &&
+    typeof vaultVerifierSecret === 'string' &&
+    vaultVerifierSecret.length >= 16
+  ) {
+    const incomingHash = crypto.createHash('sha256').update(vaultVerifierSecret).digest('hex');
+    const a = Buffer.from(incomingHash, 'hex');
+    const b = Buffer.from(row.vault_verifier_hash, 'hex');
+    if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
+      valid = true;
+    }
+  }
+
+  if (!valid) {
     res.status(400).json({ error: 'Current password is incorrect.' });
     return;
   }
@@ -504,6 +787,7 @@ app.post('/api/account/delete', requireAuth, (req: AuthedRequest, res) => {
     db.prepare(`DELETE FROM users WHERE id = ?`).run(userId);
   })();
 
+  checkpointDatabase();
   clearSessionCookie(res);
   res.json({ ok: true, message: 'Account and all data permanently deleted.' });
 });
@@ -822,6 +1106,7 @@ app.get('/api/transactions', requireAuth, (req: AuthedRequest, res) => {
     transactions: rows.map((r) => ({
       ...r,
       amount: paiseToRupees(Number(r.amount_paise)),
+      has_photo: Boolean(r.receipt_id),
     })),
     totals: {
       income: paiseToRupees(summary.income_paise),
@@ -838,10 +1123,47 @@ app.get('/api/transactions', requireAuth, (req: AuthedRequest, res) => {
   });
 });
 
+app.get('/api/transactions/:id/photo', requireAuth, (req: AuthedRequest, res) => {
+  const userId = req.user!.id;
+  const txId = Number(req.params.id);
+  const row = db
+    .prepare(
+      `SELECT t.id, r.image_data_url, r.file_name, r.mime_type
+       FROM transactions t
+       LEFT JOIN receipts r ON r.id = t.receipt_id AND r.user_id = t.user_id
+       WHERE t.id = ? AND t.user_id = ?`
+    )
+    .get(txId, userId) as
+    | { id: number; image_data_url?: string; file_name?: string; mime_type?: string }
+    | undefined;
+  if (!row) {
+    res.status(404).json({ error: 'Transaction not found.' });
+    return;
+  }
+  res.json({
+    photoUrl: row.image_data_url ?? null,
+    fileName: row.file_name ?? null,
+    mimeType: row.mime_type ?? null,
+  });
+});
+
 app.post('/api/transactions', requireAuth, (req: AuthedRequest, res) => {
   const userId = req.user!.id;
-  const { type, title, amount, txDate, txTime, categoryId, paymentMethodId, notes, receiptId, isRefund } =
-    req.body ?? {};
+  const {
+    type,
+    title,
+    amount,
+    txDate,
+    txTime,
+    categoryId,
+    paymentMethodId,
+    notes,
+    receiptId,
+    photoDataUrl,
+    photoFileName,
+    isRefund,
+    clientRequestId,
+  } = req.body ?? {};
 
   if (type !== 'expense' && type !== 'income') {
     res.status(400).json({ error: 'Transaction type must be expense or income.' });
@@ -859,6 +1181,29 @@ app.post('/api/transactions', requireAuth, (req: AuthedRequest, res) => {
   if (!isValidIsoDate(txDate)) {
     res.status(400).json({ error: 'Valid date (YYYY-MM-DD) is required.' });
     return;
+  }
+
+  let parsedPhoto: { dataUrl: string; mimeType: string; fileName: string } | null = null;
+  try {
+    parsedPhoto = parseValidPhotoUpload(photoDataUrl, photoFileName);
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid transaction photo.' });
+    return;
+  }
+
+  const cleanClientRequestId =
+    typeof clientRequestId === 'string' && /^[a-zA-Z0-9_-]{8,80}$/.test(clientRequestId.trim())
+      ? clientRequestId.trim()
+      : null;
+
+  if (cleanClientRequestId) {
+    const existingReq = db
+      .prepare(`SELECT id FROM transactions WHERE user_id = ? AND client_request_id = ?`)
+      .get(userId, cleanClientRequestId) as { id: number } | undefined;
+    if (existingReq) {
+      res.status(200).json({ id: Number(existingReq.id), deduplicated: true });
+      return;
+    }
   }
 
   const cat = db
@@ -890,45 +1235,93 @@ app.post('/api/transactions', requireAuth, (req: AuthedRequest, res) => {
     }
   }
 
-  const info = db
-    .prepare(
-      `INSERT INTO transactions (user_id, type, title, amount_paise, tx_date, tx_time, category_id, payment_method_id, notes, receipt_id, is_refund)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    )
-    .run(
-      userId,
-      type,
-      title.trim(),
-      rupeesToPaise(parsedAmount),
-      txDate,
-      typeof txTime === 'string' && txTime ? txTime : null,
-      Number(categoryId),
-      Number(paymentMethodId),
-      typeof notes === 'string' ? notes.trim() : '',
-      verifiedReceiptId,
-      isRefund ? 1 : 0
-    );
+  let insertedId: number;
+  try {
+    insertedId = db.transaction(() => {
+      let receiptRefId = verifiedReceiptId;
+      if (parsedPhoto && !receiptRefId) {
+        const recInfo = db
+          .prepare(
+            `INSERT INTO receipts (user_id, file_name, mime_type, image_data_url, merchant, extracted_amount_paise, extracted_date, raw_text, status)
+             VALUES (?, ?, ?, ?, ?, ?, ?, '', 'reviewed')`
+          )
+          .run(
+            userId,
+            parsedPhoto.fileName,
+            parsedPhoto.mimeType,
+            parsedPhoto.dataUrl,
+            title.trim().slice(0, 120),
+            rupeesToPaise(parsedAmount),
+            txDate
+          );
+        receiptRefId = Number(recInfo.lastInsertRowid);
+      }
+      const info = db
+        .prepare(
+          `INSERT INTO transactions (user_id, type, title, amount_paise, tx_date, tx_time, category_id, payment_method_id, notes, receipt_id, is_refund, client_request_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          userId,
+          type,
+          title.trim(),
+          rupeesToPaise(parsedAmount),
+          txDate,
+          typeof txTime === 'string' && txTime ? txTime : null,
+          Number(categoryId),
+          Number(paymentMethodId),
+          typeof notes === 'string' ? notes.trim() : '',
+          receiptRefId,
+          isRefund ? 1 : 0,
+          cleanClientRequestId
+        );
+      return Number(info.lastInsertRowid);
+    })();
+  } catch (err) {
+    if (cleanClientRequestId) {
+      const existingReq = db
+        .prepare(`SELECT id FROM transactions WHERE user_id = ? AND client_request_id = ?`)
+        .get(userId, cleanClientRequestId) as { id: number } | undefined;
+      if (existingReq) {
+        res.status(200).json({ id: Number(existingReq.id), deduplicated: true });
+        return;
+      }
+    }
+    throw err;
+  }
 
   if (type === 'expense') {
     evaluateBudgetAlerts(userId);
   }
 
-  res.status(201).json({ id: Number(info.lastInsertRowid) });
+  res.status(201).json({ id: insertedId });
 });
 
 app.put('/api/transactions/:id', requireAuth, (req: AuthedRequest, res) => {
   const userId = req.user!.id;
   const id = Number(req.params.id);
   const existing = db
-    .prepare(`SELECT id FROM transactions WHERE id = ? AND user_id = ?`)
-    .get(id, userId);
+    .prepare(`SELECT id, receipt_id FROM transactions WHERE id = ? AND user_id = ?`)
+    .get(id, userId) as { id: number; receipt_id: number | null } | undefined;
   if (!existing) {
     res.status(404).json({ error: 'Transaction not found.' });
     return;
   }
 
-  const { type, title, amount, txDate, txTime, categoryId, paymentMethodId, notes, isRefund } =
-    req.body ?? {};
+  const {
+    type,
+    title,
+    amount,
+    txDate,
+    txTime,
+    categoryId,
+    paymentMethodId,
+    notes,
+    photoDataUrl,
+    photoFileName,
+    removePhoto,
+    isRefund,
+  } = req.body ?? {};
   if (type !== 'expense' && type !== 'income') {
     res.status(400).json({ error: 'Invalid type.' });
     return;
@@ -947,6 +1340,14 @@ app.put('/api/transactions/:id', requireAuth, (req: AuthedRequest, res) => {
     return;
   }
 
+  let parsedPhoto: { dataUrl: string; mimeType: string; fileName: string } | null = null;
+  try {
+    parsedPhoto = parseValidPhotoUpload(photoDataUrl, photoFileName);
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid transaction photo.' });
+    return;
+  }
+
   const cat = db
     .prepare(`SELECT id FROM categories WHERE id = ? AND user_id = ? AND type = ?`)
     .get(Number(categoryId), userId, type);
@@ -958,36 +1359,84 @@ app.put('/api/transactions/:id', requireAuth, (req: AuthedRequest, res) => {
     return;
   }
 
-  db.prepare(
-    `UPDATE transactions
-     SET type = ?, title = ?, amount_paise = ?, tx_date = ?, tx_time = ?, category_id = ?, payment_method_id = ?, notes = ?, is_refund = ?, updated_at = datetime('now')
-     WHERE id = ? AND user_id = ?`
-  ).run(
-    type,
-    title.trim(),
-    rupeesToPaise(parsedAmount),
-    txDate,
-    typeof txTime === 'string' && txTime ? txTime : null,
-    Number(categoryId),
-    Number(paymentMethodId),
-    typeof notes === 'string' ? notes.trim() : '',
-    isRefund ? 1 : 0,
-    id,
-    userId
-  );
+  db.transaction(() => {
+    const oldReceiptId = existing.receipt_id ? Number(existing.receipt_id) : null;
+    let nextReceiptId: number | null = oldReceiptId;
+
+    if (parsedPhoto) {
+      const recInfo = db
+        .prepare(
+          `INSERT INTO receipts (user_id, file_name, mime_type, image_data_url, merchant, extracted_amount_paise, extracted_date, raw_text, status)
+           VALUES (?, ?, ?, ?, ?, ?, ?, '', 'reviewed')`
+        )
+        .run(
+          userId,
+          parsedPhoto.fileName,
+          parsedPhoto.mimeType,
+          parsedPhoto.dataUrl,
+          title.trim().slice(0, 120),
+          rupeesToPaise(parsedAmount),
+          txDate
+        );
+      nextReceiptId = Number(recInfo.lastInsertRowid);
+    } else if (removePhoto === true) {
+      nextReceiptId = null;
+    }
+
+    db.prepare(
+      `UPDATE transactions
+       SET type = ?, title = ?, amount_paise = ?, tx_date = ?, tx_time = ?, category_id = ?, payment_method_id = ?, notes = ?, receipt_id = ?, is_refund = ?, updated_at = datetime('now')
+       WHERE id = ? AND user_id = ?`
+    ).run(
+      type,
+      title.trim(),
+      rupeesToPaise(parsedAmount),
+      txDate,
+      typeof txTime === 'string' && txTime ? txTime : null,
+      Number(categoryId),
+      Number(paymentMethodId),
+      typeof notes === 'string' ? notes.trim() : '',
+      nextReceiptId,
+      isRefund ? 1 : 0,
+      id,
+      userId
+    );
+
+    if (oldReceiptId && oldReceiptId !== nextReceiptId) {
+      const stillUsed = db
+        .prepare(`SELECT COUNT(*) AS cnt FROM transactions WHERE receipt_id = ? AND user_id = ?`)
+        .get(oldReceiptId, userId) as { cnt: number };
+      if (stillUsed.cnt === 0) {
+        db.prepare(`DELETE FROM receipts WHERE id = ? AND user_id = ?`).run(oldReceiptId, userId);
+      }
+    }
+  })();
 
   if (type === 'expense') evaluateBudgetAlerts(userId);
   res.json({ ok: true });
 });
 
 app.delete('/api/transactions/:id', requireAuth, (req: AuthedRequest, res) => {
-  const result = db
-    .prepare(`DELETE FROM transactions WHERE id = ? AND user_id = ?`)
-    .run(Number(req.params.id), req.user!.id);
-  if (result.changes === 0) {
+  const userId = req.user!.id;
+  const id = Number(req.params.id);
+  const existing = db
+    .prepare(`SELECT id, receipt_id FROM transactions WHERE id = ? AND user_id = ?`)
+    .get(id, userId) as { id: number; receipt_id: number | null } | undefined;
+  if (!existing) {
     res.status(404).json({ error: 'Transaction not found.' });
     return;
   }
+  db.transaction(() => {
+    db.prepare(`DELETE FROM transactions WHERE id = ? AND user_id = ?`).run(id, userId);
+    if (existing.receipt_id) {
+      const stillUsed = db
+        .prepare(`SELECT COUNT(*) AS cnt FROM transactions WHERE receipt_id = ? AND user_id = ?`)
+        .get(existing.receipt_id, userId) as { cnt: number };
+      if (stillUsed.cnt === 0) {
+        db.prepare(`DELETE FROM receipts WHERE id = ? AND user_id = ?`).run(existing.receipt_id, userId);
+      }
+    }
+  })();
   res.json({ ok: true });
 });
 
@@ -1489,8 +1938,8 @@ app.get('/api/calendar', requireAuth, (req: AuthedRequest, res) => {
 
   const rows = db
     .prepare(
-      `SELECT t.id, t.type, t.title, t.amount_paise, t.tx_date, t.tx_time, t.notes,
-              c.name AS category_name, c.color AS category_color, pm.name AS payment_method_name
+      `SELECT t.id, t.type, t.title, t.amount_paise, t.tx_date, t.tx_time, t.category_id, t.payment_method_id, t.notes, t.receipt_id, t.is_refund,
+              c.name AS category_name, c.icon AS category_icon, c.color AS category_color, pm.name AS payment_method_name
        FROM transactions t
        JOIN categories c ON c.id = t.category_id
        JOIN payment_methods pm ON pm.id = t.payment_method_id
@@ -1508,7 +1957,7 @@ app.get('/api/calendar', requireAuth, (req: AuthedRequest, res) => {
     const amt = paiseToRupees(Number(r.amount_paise));
     if (r.type === 'expense') days[dateKey].spent += amt;
     else days[dateKey].income += amt;
-    days[dateKey].transactions.push({ ...r, amount: amt });
+    days[dateKey].transactions.push({ ...r, amount: amt, has_photo: Boolean(r.receipt_id) });
   }
 
   res.json({ year, month, days });
@@ -1824,35 +2273,63 @@ app.post('/api/import/full', requireAuth, (req: AuthedRequest, res) => {
     };
 
     if (Array.isArray(transactions)) {
+      const existingRows = db
+        .prepare(`SELECT type, title, amount_paise, tx_date, COALESCE(tx_time, '') AS tx_time, COALESCE(notes, '') AS notes FROM transactions WHERE user_id = ?`)
+        .all(userId) as Array<{
+        type: string;
+        title: string;
+        amount_paise: number;
+        tx_date: string;
+        tx_time: string;
+        notes: string;
+      }>;
+      const existingTxCounts = new Map<string, number>();
+      for (const r of existingRows) {
+        const sig = `${r.type}|${r.title.trim().toLowerCase()}|${r.amount_paise}|${r.tx_date}|${r.tx_time.trim()}|${r.notes.trim().toLowerCase()}`;
+        existingTxCounts.set(sig, (existingTxCounts.get(sig) ?? 0) + 1);
+      }
+      const seenImportTx = new Map<string, number>();
+
       const insertTx = db.prepare(
         `INSERT INTO transactions (user_id, type, title, amount_paise, tx_date, tx_time, category_id, payment_method_id, notes)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
       );
-      for (const item of transactions.slice(0, 500)) {
+      for (const item of transactions.slice(0, 50000)) {
         if (!item || typeof item !== 'object') continue;
         const txType = item.type === 'income' ? 'income' : 'expense';
         const title = typeof item.title === 'string' ? item.title.trim().slice(0, 160) : '';
         const amount = parsePositiveRupees(item.amount);
         if (!title || amount === null || !isValidIsoDate(item.tx_date)) continue;
+        const amountPaise = rupeesToPaise(amount);
+        const cleanTime = typeof item.tx_time === 'string' && item.tx_time ? item.tx_time.slice(0, 10) : null;
+        const cleanNotes = typeof item.notes === 'string' ? item.notes.trim().slice(0, 500) : '';
+        const sig = `${txType}|${title.toLowerCase()}|${amountPaise}|${item.tx_date}|${(cleanTime ?? '').trim()}|${cleanNotes.toLowerCase()}`;
+        const seenCount = seenImportTx.get(sig) ?? 0;
+        const existingCount = existingTxCounts.get(sig) ?? 0;
+        seenImportTx.set(sig, seenCount + 1);
+        if (seenCount < existingCount) {
+          continue;
+        }
+
         const catId = ensureCat(typeof item.category === 'string' ? item.category : 'Other', txType);
         const pmId = ensurePm(typeof item.payment_method === 'string' ? item.payment_method : 'Cash');
         insertTx.run(
           userId,
           txType,
           title,
-          rupeesToPaise(amount),
+          amountPaise,
           item.tx_date,
-          typeof item.tx_time === 'string' && item.tx_time ? item.tx_time.slice(0, 10) : null,
+          cleanTime,
           catId,
           pmId,
-          typeof item.notes === 'string' ? item.notes.trim().slice(0, 500) : ''
+          cleanNotes
         );
         importedCount += 1;
       }
     }
 
     if (Array.isArray(budgets)) {
-      for (const b of budgets.slice(0, 30)) {
+      for (const b of budgets.slice(0, 500)) {
         if (!b || typeof b !== 'object') continue;
         if (!['monthly', 'weekly', 'daily'].includes(String(b.period_type))) continue;
         const amount = parseNonNegativeRupees(b.amount);
@@ -1874,20 +2351,31 @@ app.post('/api/import/full', requireAuth, (req: AuthedRequest, res) => {
     }
 
     if (Array.isArray(goals)) {
+      const existingGoals = db
+        .prepare(`SELECT name, target_paise FROM savings_goals WHERE user_id = ?`)
+        .all(userId) as Array<{ name: string; target_paise: number }>;
+      const existingGoalSet = new Set(
+        existingGoals.map((g) => `${g.name.trim().toLowerCase()}|${g.target_paise}`)
+      );
+
       const insertGoal = db.prepare(
         `INSERT INTO savings_goals (user_id, name, target_paise, saved_paise, target_date, description)
          VALUES (?, ?, ?, ?, ?, '')`
       );
-      for (const g of goals.slice(0, 50)) {
+      for (const g of goals.slice(0, 500)) {
         if (!g || typeof g !== 'object') continue;
         const gName = typeof g.name === 'string' ? g.name.trim().slice(0, 120) : '';
         const target = parsePositiveRupees(g.target);
         const saved = parseNonNegativeRupees(g.saved ?? 0);
         if (!gName || target === null || saved === null) continue;
+        const targetPaise = rupeesToPaise(target);
+        const gKey = `${gName.toLowerCase()}|${targetPaise}`;
+        if (existingGoalSet.has(gKey)) continue;
+        existingGoalSet.add(gKey);
         insertGoal.run(
           userId,
           gName,
-          rupeesToPaise(target),
+          targetPaise,
           rupeesToPaise(saved),
           isValidIsoDate(g.target_date) ? g.target_date : null
         );
@@ -1897,6 +2385,814 @@ app.post('/api/import/full', requireAuth, (req: AuthedRequest, res) => {
   })();
 
   res.json({ ok: true, importedCount });
+});
+
+// ---------------- PERSISTENT WORKSPACE SNAPSHOT & RESTORE ----------------
+
+function handleWorkspaceSnapshotRequest(req: AuthedRequest, res: express.Response) {
+  const userId = req.user!.id;
+  const userRow = db
+    .prepare(
+      `SELECT id, name, username, email, opening_balance_paise, currency, date_format, theme, daily_limit_paise, avatar_data_url,
+              CASE WHEN recovery_pin_hash IS NOT NULL OR needs_pin_rebind = 1 THEN 1 ELSE 0 END AS has_pin
+       FROM users WHERE id = ?`
+    )
+    .get(userId) as Record<string, unknown> | undefined;
+
+  if (!userRow) {
+    res.status(404).json({ error: 'User not found.' });
+    return;
+  }
+
+  const excludeReceiptIdSet = new Set<string>();
+  const bodyIds = req.body?.excludeReceiptIds;
+  if (Array.isArray(bodyIds)) {
+    for (const id of bodyIds) {
+      if (id !== null && id !== undefined) excludeReceiptIdSet.add(String(id));
+    }
+  } else if (typeof req.query.excludeReceiptIds === 'string' && req.query.excludeReceiptIds.trim()) {
+    for (const id of req.query.excludeReceiptIds.split(',')) {
+      if (id.trim()) excludeReceiptIdSet.add(id.trim());
+    }
+  }
+
+  const settings = db
+    .prepare(`SELECT * FROM user_settings WHERE user_id = ?`)
+    .get(userId) as Record<string, unknown> | undefined;
+
+  const categories = db
+    .prepare(`SELECT id, name, type, icon, color, is_default FROM categories WHERE user_id = ? ORDER BY id ASC`)
+    .all(userId) as Array<Record<string, unknown>>;
+
+  const paymentMethods = db
+    .prepare(`SELECT id, name, icon, is_default FROM payment_methods WHERE user_id = ? ORDER BY id ASC`)
+    .all(userId) as Array<Record<string, unknown>>;
+
+  const transactions = db
+    .prepare(
+      `SELECT id, type, title, amount_paise, tx_date, tx_time, category_id, payment_method_id, notes, receipt_id, is_refund, created_at
+       FROM transactions WHERE user_id = ? ORDER BY id ASC`
+    )
+    .all(userId) as Array<Record<string, unknown>>;
+
+  const allReceiptRows = db
+    .prepare(
+      `SELECT id, file_name, mime_type, image_data_url
+       FROM receipts
+       WHERE user_id = ?
+         AND id IN (SELECT DISTINCT receipt_id FROM transactions WHERE user_id = ? AND receipt_id IS NOT NULL)
+       ORDER BY id ASC`
+    )
+    .all(userId, userId) as Array<Record<string, unknown>>;
+
+  const activeReceiptIds = allReceiptRows.map((r) => String(r.id));
+  const receipts = allReceiptRows.filter((r) => !excludeReceiptIdSet.has(String(r.id)));
+
+  const budgets = db
+    .prepare(
+      `SELECT id, period_type, category_id, amount_paise, alert_threshold_pct FROM budgets WHERE user_id = ? ORDER BY id ASC`
+    )
+    .all(userId) as Array<Record<string, unknown>>;
+
+  const savingsGoals = db
+    .prepare(
+      `SELECT id, name, target_paise, saved_paise, target_date, description, created_at FROM savings_goals WHERE user_id = ? ORDER BY id ASC`
+    )
+    .all(userId) as Array<Record<string, unknown>>;
+
+  const savingsHistory = db
+    .prepare(
+      `SELECT sh.id, sh.goal_id, sg.name AS goal_name, sh.type, sh.amount_paise, sh.tx_date, sh.notes, sh.created_at
+       FROM savings_history sh
+       JOIN savings_goals sg ON sg.id = sh.goal_id
+       WHERE sh.user_id = ? ORDER BY sh.id ASC`
+    )
+    .all(userId) as Array<Record<string, unknown>>;
+
+  const recurringTransactions = db
+    .prepare(
+      `SELECT id, title, type, amount_paise, frequency, due_date, next_run_date, last_generated_date, status, category_id, payment_method_id, reminder_days
+       FROM recurring_transactions WHERE user_id = ? ORDER BY id ASC`
+    )
+    .all(userId) as Array<Record<string, unknown>>;
+
+  const challengeRows = db
+    .prepare(
+      `SELECT id, title, description, category_id, target_amount_paise, start_date, end_date, status
+       FROM challenges WHERE user_id = ? ORDER BY id ASC`
+    )
+    .all(userId) as Array<Record<string, unknown>>;
+
+  const challengeProgressRows = db
+    .prepare(
+      `SELECT challenge_id, log_date, success, saved_paise, notes FROM challenge_progress WHERE user_id = ? ORDER BY id ASC`
+    )
+    .all(userId) as Array<Record<string, unknown>>;
+
+  const progressByChal = new Map<number, Array<Record<string, unknown>>>();
+  for (const p of challengeProgressRows) {
+    const cid = Number(p.challenge_id);
+    if (!progressByChal.has(cid)) progressByChal.set(cid, []);
+    progressByChal.get(cid)!.push({
+      log_date: String(p.log_date),
+      success: Number(p.success ?? 1),
+      savedAmount: paiseToRupees(Number(p.saved_paise || 0)),
+      notes: String(p.notes || ''),
+    });
+  }
+
+  const assets = db
+    .prepare(`SELECT id, name, category, amount_paise, notes FROM assets WHERE user_id = ? ORDER BY id ASC`)
+    .all(userId) as Array<Record<string, unknown>>;
+
+  const liabilities = db
+    .prepare(`SELECT id, name, category, amount_paise, notes FROM liabilities WHERE user_id = ? ORDER BY id ASC`)
+    .all(userId) as Array<Record<string, unknown>>;
+
+  const notifications = db
+    .prepare(
+      `SELECT id, type, title, message, severity, is_read, created_at
+       FROM notifications WHERE user_id = ? ORDER BY id DESC LIMIT 60`
+    )
+    .all(userId) as Array<Record<string, unknown>>;
+
+  res.json({
+    snapshot: {
+      user: formatServerUser(userRow),
+      notificationSettings: {
+        notify_budget_80: Number(settings?.notify_budget_80 ?? 1),
+        notify_budget_exceeded: Number(settings?.notify_budget_exceeded ?? 1),
+        notify_upcoming_bills: Number(settings?.notify_upcoming_bills ?? 1),
+        notify_daily_limit: Number(settings?.notify_daily_limit ?? 1),
+        notify_unusual_spend: Number(settings?.notify_unusual_spend ?? 1),
+        notify_goal_progress: Number(settings?.notify_goal_progress ?? 1),
+      },
+      categories: categories.map((c) => ({
+        id: String(c.id),
+        name: String(c.name),
+        type: c.type === 'income' ? 'income' : 'expense',
+        icon: String(c.icon || 'tag'),
+        color: String(c.color || '#059669'),
+        is_default: Number(c.is_default || 0),
+      })),
+      paymentMethods: paymentMethods.map((p) => ({
+        id: String(p.id),
+        name: String(p.name),
+        icon: String(p.icon || 'wallet'),
+        is_default: Number(p.is_default || 0),
+      })),
+      transactions: transactions.map((t) => ({
+        id: String(t.id),
+        type: t.type === 'income' ? 'income' : 'expense',
+        title: String(t.title),
+        amount: paiseToRupees(Number(t.amount_paise)),
+        tx_date: String(t.tx_date),
+        tx_time: t.tx_time ? String(t.tx_time) : null,
+        category_id: String(t.category_id),
+        payment_method_id: String(t.payment_method_id),
+        notes: String(t.notes || ''),
+        receipt_id: t.receipt_id !== null && t.receipt_id !== undefined ? String(t.receipt_id) : null,
+        is_refund: Number(t.is_refund || 0),
+        created_at: String(t.created_at || ''),
+      })),
+      budgets: budgets.map((b) => ({
+        id: String(b.id),
+        period_type: String(b.period_type),
+        category_id: b.category_id !== null && b.category_id !== undefined ? String(b.category_id) : null,
+        amount: paiseToRupees(Number(b.amount_paise)),
+        alert_threshold_pct: Number(b.alert_threshold_pct ?? 80),
+      })),
+      savingsGoals: savingsGoals.map((g) => ({
+        id: String(g.id),
+        name: String(g.name),
+        target: paiseToRupees(Number(g.target_paise)),
+        saved: paiseToRupees(Number(g.saved_paise)),
+        target_date: g.target_date ? String(g.target_date) : null,
+        description: String(g.description || ''),
+        created_at: String(g.created_at || ''),
+      })),
+      savingsHistory: savingsHistory.map((h) => ({
+        id: String(h.id),
+        goal_id: String(h.goal_id),
+        goal_name: String(h.goal_name || ''),
+        type: h.type === 'withdrawal' ? 'withdrawal' : 'deposit',
+        amount: paiseToRupees(Number(h.amount_paise)),
+        tx_date: String(h.tx_date),
+        notes: String(h.notes || ''),
+        created_at: String(h.created_at || ''),
+      })),
+      recurringTransactions: recurringTransactions.map((r) => ({
+        id: String(r.id),
+        title: String(r.title),
+        type: r.type === 'income' ? 'income' : 'expense',
+        amount: paiseToRupees(Number(r.amount_paise)),
+        frequency: String(r.frequency),
+        due_date: String(r.due_date),
+        next_run_date: String(r.next_run_date),
+        last_generated_date: r.last_generated_date ? String(r.last_generated_date) : null,
+        status: r.status === 'paid' ? 'paid' : 'unpaid',
+        category_id: String(r.category_id),
+        payment_method_id: String(r.payment_method_id),
+        reminder_days: Number(r.reminder_days ?? 3),
+      })),
+      challenges: challengeRows.map((ch) => ({
+        id: String(ch.id),
+        title: String(ch.title),
+        description: String(ch.description || ''),
+        category_id: ch.category_id !== null && ch.category_id !== undefined ? String(ch.category_id) : null,
+        targetAmount: paiseToRupees(Number(ch.target_amount_paise)),
+        start_date: String(ch.start_date),
+        end_date: String(ch.end_date),
+        status: String(ch.status || 'ongoing'),
+        progress: progressByChal.get(Number(ch.id)) ?? [],
+      })),
+      assets: assets.map((a) => ({
+        id: String(a.id),
+        name: String(a.name),
+        category: String(a.category),
+        amount: paiseToRupees(Number(a.amount_paise)),
+        notes: String(a.notes || ''),
+      })),
+      liabilities: liabilities.map((l) => ({
+        id: String(l.id),
+        name: String(l.name),
+        category: String(l.category),
+        amount: paiseToRupees(Number(l.amount_paise)),
+        notes: String(l.notes || ''),
+      })),
+      notifications: notifications.map((n) => ({
+        id: String(n.id),
+        type: String(n.type),
+        title: String(n.title),
+        message: String(n.message),
+        severity: String(n.severity || 'info'),
+        is_read: Number(n.is_read || 0),
+        created_at: String(n.created_at || ''),
+      })),
+      receipts: receipts.map((r) => ({
+        id: String(r.id),
+        file_name: String(r.file_name || 'transaction-photo.jpg'),
+        mime_type: String(r.mime_type || 'image/jpeg'),
+        image_data_url: String(r.image_data_url || ''),
+      })),
+      activeReceiptIds,
+    },
+  });
+}
+
+app.get('/api/workspace/snapshot', requireAuth, handleWorkspaceSnapshotRequest);
+app.post('/api/workspace/snapshot', requireAuth, handleWorkspaceSnapshotRequest);
+
+app.post('/api/workspace/restore', (req, res) => {
+  const { snapshot, password, recoveryPin, vaultVerifierSecret, pinVerifierSecret } = req.body ?? {};
+  if (!snapshot || typeof snapshot !== 'object' || !snapshot.user || typeof snapshot.user !== 'object') {
+    res.status(400).json({ error: 'Invalid workspace snapshot.' });
+    return;
+  }
+
+  const rawEmail = typeof snapshot.user.email === 'string' ? snapshot.user.email.trim().toLowerCase() : '';
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail) || rawEmail === 'arjun.mehta@pennywise.app') {
+    res.status(400).json({ error: 'Invalid account email for restore.' });
+    return;
+  }
+
+  const rawUsername =
+    typeof snapshot.user.username === 'string' && /^[a-z0-9._-]{3,30}$/.test(snapshot.user.username.trim().toLowerCase())
+      ? snapshot.user.username.trim().toLowerCase()
+      : null;
+
+  // Never overwrite an account that already exists on the server
+  const existingByEmail = db
+    .prepare(
+      `SELECT id, name, username, email, password_hash, opening_balance_paise, currency, date_format, theme, daily_limit_paise, avatar_data_url,
+              CASE WHEN recovery_pin_hash IS NOT NULL THEN 1 ELSE 0 END AS has_pin
+       FROM users WHERE email = ?`
+    )
+    .get(rawEmail) as (Record<string, unknown> & { id: number; password_hash: string }) | undefined;
+
+  if (existingByEmail) {
+    if (typeof password === 'string' && password && verifyPassword(password, existingByEmail.password_hash)) {
+      const { token } = createSession(existingByEmail.id);
+      setSessionCookie(res, token);
+      const settings = db
+        .prepare(`SELECT * FROM user_settings WHERE user_id = ?`)
+        .get(existingByEmail.id) as Record<string, unknown> | undefined;
+      const { password_hash: _ph, ...safeUser } = existingByEmail;
+      res.json({
+        token,
+        user: formatServerUser(safeUser),
+        notificationSettings: settings ?? {
+          notify_budget_80: 1,
+          notify_budget_exceeded: 1,
+          notify_upcoming_bills: 1,
+          notify_daily_limit: 1,
+          notify_unusual_spend: 1,
+          notify_goal_progress: 1,
+        },
+      });
+      return;
+    }
+    res.status(409).json({ error: 'Account already exists on server. Please sign in.' });
+    return;
+  }
+
+  const cleanUsername =
+    rawUsername && !db.prepare(`SELECT id FROM users WHERE LOWER(username) = LOWER(?)`).get(rawUsername)
+      ? rawUsername
+      : null;
+
+  const cleanName =
+    typeof snapshot.user.name === 'string' && snapshot.user.name.trim().length >= 1
+      ? snapshot.user.name.trim().slice(0, 80)
+      : cleanUsername || rawEmail.split('@')[0];
+
+  const hasDirectPassword = typeof password === 'string' && password.length >= 8;
+  const passwordHash = hasDirectPassword
+    ? hashPassword(password)
+    : hashPassword(crypto.randomBytes(24).toString('hex'));
+  const needsPasswordRebind = hasDirectPassword ? 0 : 1;
+  const vaultVerifierHash =
+    !hasDirectPassword && typeof vaultVerifierSecret === 'string' && vaultVerifierSecret.length >= 16
+      ? crypto.createHash('sha256').update(vaultVerifierSecret).digest('hex')
+      : null;
+
+  const cleanPin = typeof recoveryPin === 'string' ? recoveryPin.trim() : '';
+  const hasDirectPin = /^\d{4,6}$/.test(cleanPin);
+  const recoveryPinHash = hasDirectPin ? hashPassword(cleanPin) : null;
+  const needsPinRebind = hasDirectPin ? 0 : pinVerifierSecret ? 1 : 0;
+  const pinVerifierHash =
+    !hasDirectPin && typeof pinVerifierSecret === 'string' && pinVerifierSecret.length >= 16
+      ? crypto.createHash('sha256').update(pinVerifierSecret).digest('hex')
+      : null;
+
+  const openingBalance = parseNonNegativeRupees(snapshot.user.openingBalance ?? 0) ?? 0;
+  const dailyLimit = parseNonNegativeRupees(snapshot.user.dailyLimit ?? 1500) ?? 1500;
+  const currency = ['INR', 'USD', 'EUR', 'GBP'].includes(String(snapshot.user.currency))
+    ? String(snapshot.user.currency)
+    : 'INR';
+  const dateFormat = ['DD/MM/YYYY', 'MM/DD/YYYY', 'YYYY-MM-DD'].includes(String(snapshot.user.date_format))
+    ? String(snapshot.user.date_format)
+    : 'DD/MM/YYYY';
+  const theme = snapshot.user.theme === 'dark' ? 'dark' : 'light';
+  let restoredAvatarUrl: string | null = null;
+  try {
+    restoredAvatarUrl = parseValidAvatarUpload(snapshot.user.avatarUrl ?? null);
+  } catch {
+    restoredAvatarUrl = null;
+  }
+
+  const txIdMap: Record<string, number> = {};
+  const newUserId = db.transaction(() => {
+    const info = db
+      .prepare(
+        `INSERT INTO users (
+          name, username, email, password_hash, recovery_pin_hash,
+          vault_verifier_hash, pin_verifier_hash, needs_password_rebind, needs_pin_rebind,
+          opening_balance_paise, currency, date_format, theme, daily_limit_paise, avatar_data_url
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        cleanName,
+        cleanUsername,
+        rawEmail,
+        passwordHash,
+        recoveryPinHash,
+        vaultVerifierHash,
+        pinVerifierHash,
+        needsPasswordRebind,
+        needsPinRebind,
+        rupeesToPaise(openingBalance),
+        currency,
+        dateFormat,
+        theme,
+        rupeesToPaise(dailyLimit),
+        restoredAvatarUrl
+      );
+    const uid = Number(info.lastInsertRowid);
+
+    const ns = snapshot.notificationSettings ?? {};
+    db.prepare(
+      `INSERT INTO user_settings (
+        user_id, notify_budget_80, notify_budget_exceeded, notify_upcoming_bills,
+        notify_daily_limit, notify_unusual_spend, notify_goal_progress
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      uid,
+      ns.notify_budget_80 === 0 ? 0 : 1,
+      ns.notify_budget_exceeded === 0 ? 0 : 1,
+      ns.notify_upcoming_bills === 0 ? 0 : 1,
+      ns.notify_daily_limit === 0 ? 0 : 1,
+      ns.notify_unusual_spend === 0 ? 0 : 1,
+      ns.notify_goal_progress === 0 ? 0 : 1
+    );
+
+    const catMap = new Map<string, number>();
+    const snapCats = Array.isArray(snapshot.categories) ? snapshot.categories : [];
+    const insertCat = db.prepare(
+      `INSERT OR IGNORE INTO categories (user_id, name, type, icon, color, is_default) VALUES (?, ?, ?, ?, ?, ?)`
+    );
+    if (snapCats.length > 0) {
+      for (const c of snapCats) {
+        if (!c || typeof c !== 'object') continue;
+        const cType = c.type === 'income' ? 'income' : 'expense';
+        const cName = typeof c.name === 'string' && c.name.trim() ? c.name.trim().slice(0, 60) : 'Other';
+        const resInsert = insertCat.run(
+          uid,
+          cName,
+          cType,
+          typeof c.icon === 'string' && c.icon ? c.icon : 'tag',
+          typeof c.color === 'string' && c.color ? c.color : '#059669',
+          c.is_default ? 1 : 0
+        );
+        let mappedId = Number(resInsert.lastInsertRowid);
+        if (!mappedId) {
+          const existingCat = db
+            .prepare(`SELECT id FROM categories WHERE user_id = ? AND name = ? AND type = ?`)
+            .get(uid, cName, cType) as { id: number } | undefined;
+          mappedId = existingCat?.id ?? 0;
+        }
+        if (mappedId && c.id !== undefined) {
+          catMap.set(String(c.id), mappedId);
+        }
+      }
+    }
+
+    const pmMap = new Map<string, number>();
+    const snapPms = Array.isArray(snapshot.paymentMethods) ? snapshot.paymentMethods : [];
+    const insertPm = db.prepare(
+      `INSERT OR IGNORE INTO payment_methods (user_id, name, icon, is_default) VALUES (?, ?, ?, ?)`
+    );
+    if (snapPms.length > 0) {
+      for (const p of snapPms) {
+        if (!p || typeof p !== 'object') continue;
+        const pName = typeof p.name === 'string' && p.name.trim() ? p.name.trim().slice(0, 60) : 'Cash';
+        const resInsert = insertPm.run(
+          uid,
+          pName,
+          typeof p.icon === 'string' && p.icon ? p.icon : 'wallet',
+          p.is_default ? 1 : 0
+        );
+        let mappedId = Number(resInsert.lastInsertRowid);
+        if (!mappedId) {
+          const existingPm = db
+            .prepare(`SELECT id FROM payment_methods WHERE user_id = ? AND name = ?`)
+            .get(uid, pName) as { id: number } | undefined;
+          mappedId = existingPm?.id ?? 0;
+        }
+        if (mappedId && p.id !== undefined) {
+          pmMap.set(String(p.id), mappedId);
+        }
+      }
+    }
+
+    // Ensure defaults exist if categories or payment methods were missing
+    if (catMap.size === 0 || pmMap.size === 0) {
+      seedUserDefaults(uid);
+    }
+
+    const fallbackExpenseCat = (
+      db.prepare(`SELECT id FROM categories WHERE user_id = ? AND type = 'expense' LIMIT 1`).get(uid) as
+        | { id: number }
+        | undefined
+    )?.id;
+    const fallbackIncomeCat = (
+      db.prepare(`SELECT id FROM categories WHERE user_id = ? AND type = 'income' LIMIT 1`).get(uid) as
+        | { id: number }
+        | undefined
+    )?.id;
+    const fallbackPm = (
+      db.prepare(`SELECT id FROM payment_methods WHERE user_id = ? LIMIT 1`).get(uid) as
+        | { id: number }
+        | undefined
+    )?.id;
+
+    const resolveCat = (oldId: unknown, txType: 'expense' | 'income'): number => {
+      const mapped = oldId !== null && oldId !== undefined ? catMap.get(String(oldId)) : undefined;
+      if (mapped) return mapped;
+      return (txType === 'income' ? fallbackIncomeCat : fallbackExpenseCat) ?? fallbackExpenseCat ?? 1;
+    };
+    const resolvePm = (oldId: unknown): number => {
+      const mapped = oldId !== null && oldId !== undefined ? pmMap.get(String(oldId)) : undefined;
+      if (mapped) return mapped;
+      return fallbackPm ?? 1;
+    };
+
+    const snapBudgets = Array.isArray(snapshot.budgets) ? snapshot.budgets : [];
+    const insertBudget = db.prepare(
+      `INSERT INTO budgets (user_id, period_type, category_id, amount_paise, alert_threshold_pct) VALUES (?, ?, ?, ?, ?)`
+    );
+    for (const b of snapBudgets) {
+      if (!b || typeof b !== 'object') continue;
+      if (!['monthly', 'weekly', 'daily', 'category'].includes(String(b.period_type))) continue;
+      const amt = parseNonNegativeRupees(b.amount);
+      if (amt === null) continue;
+      const mappedCat = b.period_type === 'category' ? resolveCat(b.category_id, 'expense') : null;
+      insertBudget.run(
+        uid,
+        b.period_type,
+        mappedCat,
+        rupeesToPaise(amt),
+        Number(b.alert_threshold_pct ?? 80)
+      );
+    }
+    const hasMonthly = db
+      .prepare(`SELECT id FROM budgets WHERE user_id = ? AND period_type = 'monthly'`)
+      .get(uid);
+    if (!hasMonthly) {
+      insertBudget.run(uid, 'monthly', null, rupeesToPaise(30000), 80);
+    }
+
+    const receiptMap = new Map<string, number>();
+    const snapReceipts = Array.isArray(snapshot.receipts) ? snapshot.receipts : [];
+    const insertReceipt = db.prepare(
+      `INSERT INTO receipts (user_id, file_name, mime_type, image_data_url, status)
+       VALUES (?, ?, ?, ?, 'reviewed')`
+    );
+    for (const r of snapReceipts) {
+      if (!r || typeof r !== 'object' || typeof r.image_data_url !== 'string' || !r.image_data_url) continue;
+      try {
+        const valid = parseValidPhotoUpload(r.image_data_url, r.file_name);
+        if (!valid) continue;
+        const rInfo = insertReceipt.run(uid, valid.fileName, valid.mimeType, valid.dataUrl);
+        if (r.id !== undefined) {
+          receiptMap.set(String(r.id), Number(rInfo.lastInsertRowid));
+        }
+      } catch {
+        // skip invalid snapshot receipt
+      }
+    }
+
+    const snapTxs = Array.isArray(snapshot.transactions) ? snapshot.transactions : [];
+    const insertTx = db.prepare(
+      `INSERT INTO transactions (user_id, type, title, amount_paise, tx_date, tx_time, category_id, payment_method_id, notes, receipt_id, is_refund)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    for (const t of snapTxs) {
+      if (!t || typeof t !== 'object') continue;
+      const txType = t.type === 'income' ? 'income' : 'expense';
+      const title = typeof t.title === 'string' && t.title.trim() ? t.title.trim().slice(0, 160) : 'Transaction';
+      const amt = parsePositiveRupees(t.amount);
+      if (amt === null || !isValidIsoDate(t.tx_date)) continue;
+      const mappedReceiptId =
+        t.receipt_id !== null && t.receipt_id !== undefined ? (receiptMap.get(String(t.receipt_id)) ?? null) : null;
+      const txInfo = insertTx.run(
+        uid,
+        txType,
+        title,
+        rupeesToPaise(amt),
+        t.tx_date,
+        typeof t.tx_time === 'string' && t.tx_time ? t.tx_time : null,
+        resolveCat(t.category_id, txType),
+        resolvePm(t.payment_method_id),
+        typeof t.notes === 'string' ? t.notes : '',
+        mappedReceiptId,
+        t.is_refund ? 1 : 0
+      );
+      if (t.id !== undefined && t.id !== null) {
+        txIdMap[String(t.id)] = Number(txInfo.lastInsertRowid);
+      }
+    }
+
+    const goalMap = new Map<string, number>();
+    const snapGoals = Array.isArray(snapshot.savingsGoals) ? snapshot.savingsGoals : [];
+    const insertGoal = db.prepare(
+      `INSERT INTO savings_goals (user_id, name, target_paise, saved_paise, target_date, description)
+       VALUES (?, ?, ?, ?, ?, ?)`
+    );
+    for (const g of snapGoals) {
+      if (!g || typeof g !== 'object') continue;
+      const gName = typeof g.name === 'string' && g.name.trim() ? g.name.trim().slice(0, 120) : 'Goal';
+      const target = parsePositiveRupees(g.target);
+      const saved = parseNonNegativeRupees(g.saved ?? 0);
+      if (target === null || saved === null) continue;
+      const infoGoal = insertGoal.run(
+        uid,
+        gName,
+        rupeesToPaise(target),
+        rupeesToPaise(saved),
+        isValidIsoDate(g.target_date) ? g.target_date : null,
+        typeof g.description === 'string' ? g.description : ''
+      );
+      if (g.id !== undefined) {
+        goalMap.set(String(g.id), Number(infoGoal.lastInsertRowid));
+      }
+    }
+
+    const snapHistory = Array.isArray(snapshot.savingsHistory) ? snapshot.savingsHistory : [];
+    const insertSh = db.prepare(
+      `INSERT INTO savings_history (user_id, goal_id, type, amount_paise, tx_date, notes) VALUES (?, ?, ?, ?, ?, ?)`
+    );
+    for (const h of snapHistory) {
+      if (!h || typeof h !== 'object') continue;
+      const mappedGoalId = h.goal_id !== undefined ? goalMap.get(String(h.goal_id)) : undefined;
+      if (!mappedGoalId) continue;
+      const amt = parsePositiveRupees(h.amount);
+      if (amt === null || !isValidIsoDate(h.tx_date)) continue;
+      insertSh.run(
+        uid,
+        mappedGoalId,
+        h.type === 'withdrawal' ? 'withdrawal' : 'deposit',
+        rupeesToPaise(amt),
+        h.tx_date,
+        typeof h.notes === 'string' ? h.notes : ''
+      );
+    }
+
+    const snapRec = Array.isArray(snapshot.recurringTransactions) ? snapshot.recurringTransactions : [];
+    const insertRec = db.prepare(
+      `INSERT INTO recurring_transactions (user_id, title, type, amount_paise, frequency, due_date, next_run_date, last_generated_date, status, category_id, payment_method_id, reminder_days)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    for (const r of snapRec) {
+      if (!r || typeof r !== 'object') continue;
+      const txType = r.type === 'income' ? 'income' : 'expense';
+      const amt = parsePositiveRupees(r.amount);
+      if (amt === null || !isValidIsoDate(r.due_date)) continue;
+      if (!['daily', 'weekly', 'monthly', 'yearly'].includes(String(r.frequency))) continue;
+      insertRec.run(
+        uid,
+        typeof r.title === 'string' && r.title.trim() ? r.title.trim().slice(0, 160) : 'Bill',
+        txType,
+        rupeesToPaise(amt),
+        r.frequency,
+        r.due_date,
+        isValidIsoDate(r.next_run_date) ? r.next_run_date : r.due_date,
+        isValidIsoDate(r.last_generated_date) ? r.last_generated_date : null,
+        r.status === 'paid' ? 'paid' : 'unpaid',
+        resolveCat(r.category_id, txType),
+        resolvePm(r.payment_method_id),
+        Number(r.reminder_days ?? 3)
+      );
+    }
+
+    const snapChals = Array.isArray(snapshot.challenges) ? snapshot.challenges : [];
+    const insertChal = db.prepare(
+      `INSERT INTO challenges (user_id, title, description, category_id, target_amount_paise, start_date, end_date, status)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    const insertCp = db.prepare(
+      `INSERT INTO challenge_progress (user_id, challenge_id, log_date, success, saved_paise, notes) VALUES (?, ?, ?, ?, ?, ?)`
+    );
+    for (const ch of snapChals) {
+      if (!ch || typeof ch !== 'object') continue;
+      if (!isValidIsoDate(ch.start_date) || !isValidIsoDate(ch.end_date)) continue;
+      const target = parseNonNegativeRupees(ch.targetAmount ?? 0) ?? 0;
+      const mappedCat = ch.category_id ? resolveCat(ch.category_id, 'expense') : null;
+      const status = ['ongoing', 'completed', 'failed'].includes(String(ch.status)) ? String(ch.status) : 'ongoing';
+      const cInfo = insertChal.run(
+        uid,
+        typeof ch.title === 'string' && ch.title.trim() ? ch.title.trim().slice(0, 120) : 'Challenge',
+        typeof ch.description === 'string' ? ch.description : '',
+        mappedCat,
+        rupeesToPaise(target),
+        ch.start_date,
+        ch.end_date,
+        status
+      );
+      const newCid = Number(cInfo.lastInsertRowid);
+      if (Array.isArray(ch.progress)) {
+        for (const p of ch.progress) {
+          if (!p || typeof p !== 'object' || !isValidIsoDate(p.log_date)) continue;
+          const saved = parseNonNegativeRupees(p.savedAmount ?? 0) ?? 0;
+          insertCp.run(
+            uid,
+            newCid,
+            p.log_date,
+            p.success === 0 ? 0 : 1,
+            rupeesToPaise(saved),
+            typeof p.notes === 'string' ? p.notes : ''
+          );
+        }
+      }
+    }
+
+    const snapAssets = Array.isArray(snapshot.assets) ? snapshot.assets : [];
+    const insertAsset = db.prepare(
+      `INSERT INTO assets (user_id, name, category, amount_paise, notes) VALUES (?, ?, ?, ?, ?)`
+    );
+    for (const a of snapAssets) {
+      if (!a || typeof a !== 'object') continue;
+      const val = parseNonNegativeRupees(a.amount);
+      if (val === null) continue;
+      const cat = ['Cash', 'Savings', 'Investments', 'Other'].includes(String(a.category))
+        ? String(a.category)
+        : 'Other';
+      insertAsset.run(
+        uid,
+        typeof a.name === 'string' && a.name.trim() ? a.name.trim().slice(0, 120) : 'Asset',
+        cat,
+        rupeesToPaise(val),
+        typeof a.notes === 'string' ? a.notes : ''
+      );
+    }
+
+    const snapLiabs = Array.isArray(snapshot.liabilities) ? snapshot.liabilities : [];
+    const insertLiab = db.prepare(
+      `INSERT INTO liabilities (user_id, name, category, amount_paise, notes) VALUES (?, ?, ?, ?, ?)`
+    );
+    for (const l of snapLiabs) {
+      if (!l || typeof l !== 'object') continue;
+      const val = parseNonNegativeRupees(l.amount);
+      if (val === null) continue;
+      const cat = ['Loans', 'Credit Card Dues', 'Other Debts'].includes(String(l.category))
+        ? String(l.category)
+        : 'Other Debts';
+      insertLiab.run(
+        uid,
+        typeof l.name === 'string' && l.name.trim() ? l.name.trim().slice(0, 120) : 'Liability',
+        cat,
+        rupeesToPaise(val),
+        typeof l.notes === 'string' ? l.notes : ''
+      );
+    }
+
+    const snapNotifs = Array.isArray(snapshot.notifications) ? snapshot.notifications : [];
+    const insertNotif = db.prepare(
+      `INSERT INTO notifications (user_id, type, title, message, severity, is_read) VALUES (?, ?, ?, ?, ?, ?)`
+    );
+    for (const n of snapNotifs.slice(0, 60)) {
+      if (!n || typeof n !== 'object') continue;
+      const sev = ['info', 'success', 'warning', 'danger'].includes(String(n.severity))
+        ? String(n.severity)
+        : 'info';
+      insertNotif.run(
+        uid,
+        typeof n.type === 'string' ? n.type : 'info',
+        typeof n.title === 'string' ? n.title : 'Notification',
+        typeof n.message === 'string' ? n.message : '',
+        sev,
+        n.is_read ? 1 : 0
+      );
+    }
+
+    return uid;
+  })();
+
+  const restoredUser = db
+    .prepare(
+      `SELECT id, name, username, email, opening_balance_paise, currency, date_format, theme, daily_limit_paise, avatar_data_url,
+              CASE WHEN recovery_pin_hash IS NOT NULL OR needs_pin_rebind = 1 THEN 1 ELSE 0 END AS has_pin
+       FROM users WHERE id = ?`
+    )
+    .get(newUserId) as Record<string, unknown>;
+  const restoredSettings = db
+    .prepare(`SELECT * FROM user_settings WHERE user_id = ?`)
+    .get(newUserId) as Record<string, unknown>;
+
+  checkpointDatabase();
+
+  const { token } = createSession(newUserId);
+  setSessionCookie(res, token);
+
+  res.status(201).json({
+    token,
+    user: formatServerUser(restoredUser),
+    notificationSettings: restoredSettings,
+    txIdMap,
+  });
+});
+
+app.post('/api/workspace/restore-receipts', requireAuth, (req: AuthedRequest, res) => {
+  const userId = req.user!.id;
+  const items = Array.isArray(req.body?.items) ? req.body.items : [];
+  if (items.length === 0) {
+    res.json({ restoredCount: 0 });
+    return;
+  }
+
+  let restoredCount = 0;
+  db.transaction(() => {
+    const insertReceipt = db.prepare(
+      `INSERT INTO receipts (user_id, file_name, mime_type, image_data_url, status)
+       VALUES (?, ?, ?, ?, 'reviewed')`
+    );
+    const bindTx = db.prepare(
+      `UPDATE transactions SET receipt_id = ? WHERE id = ? AND user_id = ?`
+    );
+
+    for (const item of items) {
+      if (!item || typeof item !== 'object' || typeof item.image_data_url !== 'string') continue;
+      try {
+        const valid = parseValidPhotoUpload(item.image_data_url, item.file_name);
+        if (!valid) continue;
+        const rInfo = insertReceipt.run(userId, valid.fileName, valid.mimeType, valid.dataUrl);
+        const newReceiptId = Number(rInfo.lastInsertRowid);
+        const txIds = Array.isArray(item.txIds) ? item.txIds : [];
+        for (const txId of txIds) {
+          const numId = Number(txId);
+          if (Number.isFinite(numId) && numId > 0) {
+            bindTx.run(newReceiptId, numId, userId);
+          }
+        }
+        restoredCount += 1;
+      } catch {
+        // skip malformed item
+      }
+    }
+  })();
+
+  checkpointDatabase();
+  res.json({ restoredCount });
 });
 
 // ---------------- VITE / STATIC SERVING ----------------
