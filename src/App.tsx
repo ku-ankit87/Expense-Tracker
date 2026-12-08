@@ -28,7 +28,7 @@ import {
   Wallet,
   X,
 } from 'lucide-react';
-import { AnimatePresence, MotionConfig, motion } from 'motion/react';
+import { motion } from 'motion/react';
 import { AuthScreen } from './components/AuthScreen';
 import { InteractiveBackground } from './components/InteractiveBackground';
 import { TransactionModal } from './components/TransactionModal';
@@ -47,6 +47,7 @@ import {
   clearStoreCache,
   deactivateDemoMode,
   ensureFirebaseUserWorkspace,
+  getWorkspaceSignatureSnapshot,
   isDemoModeActive,
   subscribeFirebaseWorkspace,
 } from './lib/firestoreStore';
@@ -87,6 +88,34 @@ const NAV_ITEMS: Array<{ id: NavSection; label: string; icon: React.ComponentTyp
   { id: 'settings', label: 'Settings', icon: Settings },
 ];
 
+function isSameUserProfile(a: UserProfile | null, b: UserProfile | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.id === b.id &&
+    a.name === b.name &&
+    (a.username ?? null) === (b.username ?? null) &&
+    a.email === b.email &&
+    (a.avatarUrl ?? null) === (b.avatarUrl ?? null) &&
+    a.currency === b.currency &&
+    a.date_format === b.date_format &&
+    a.theme === b.theme &&
+    a.openingBalance === b.openingBalance &&
+    a.dailyLimit === b.dailyLimit
+  );
+}
+
+function isSameNotifSettings(a: NotificationSettings, b: NotificationSettings): boolean {
+  return (
+    a.notify_budget_80 === b.notify_budget_80 &&
+    a.notify_budget_exceeded === b.notify_budget_exceeded &&
+    a.notify_upcoming_bills === b.notify_upcoming_bills &&
+    a.notify_daily_limit === b.notify_daily_limit &&
+    a.notify_unusual_spend === b.notify_unusual_spend &&
+    a.notify_goal_progress === b.notify_goal_progress
+  );
+}
+
 export default function App() {
   const [booting, setBooting] = useState(true);
   const [user, setUser] = useState<UserProfile | null>(null);
@@ -98,6 +127,14 @@ export default function App() {
     notify_unusual_spend: 1,
     notify_goal_progress: 1,
   });
+
+  const setUserIfChanged = useCallback((next: UserProfile | null) => {
+    setUser((prev) => (isSameUserProfile(prev, next) ? prev : next));
+  }, []);
+
+  const setNotifSettingsIfChanged = useCallback((next: NotificationSettings) => {
+    setNotifSettings((prev) => (isSameNotifSettings(prev, next) ? prev : next));
+  }, []);
 
   const [section, setSection] = useState<NavSection>('dashboard');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -157,8 +194,8 @@ export default function App() {
           deactivateDemoMode();
           setPersistedActiveEmail(fbUser.email || null);
           const ws = await ensureFirebaseUserWorkspace(fbUser);
-          setUser(ws.user);
-          setNotifSettings(ws.notificationSettings);
+          setUserIfChanged(ws.user);
+          setNotifSettingsIfChanged(ws.notificationSettings);
           return;
         }
 
@@ -174,8 +211,8 @@ export default function App() {
               user: UserProfile;
               notificationSettings: NotificationSettings;
             }>('/api/auth/me');
-            setUser(res.user);
-            setNotifSettings(res.notificationSettings);
+            setUserIfChanged(res.user);
+            setNotifSettingsIfChanged(res.notificationSettings);
             setPersistedActiveEmail(res.user.email);
             void syncServerWorkspaceSnapshot();
             return;
@@ -183,8 +220,8 @@ export default function App() {
             // If server DB restarted or session expired, restore workspace from client vault
             const restored = await restoreServerSessionFromVault();
             if (restored) {
-              setUser(restored.user);
-              setNotifSettings(restored.notificationSettings);
+              setUserIfChanged(restored.user);
+              setNotifSettingsIfChanged(restored.notificationSettings);
               return;
             }
           }
@@ -196,8 +233,8 @@ export default function App() {
             user: UserProfile;
             notificationSettings: NotificationSettings;
           }>('/api/auth/me');
-          setUser(res.user);
-          setNotifSettings(res.notificationSettings);
+          setUserIfChanged(res.user);
+          setNotifSettingsIfChanged(res.notificationSettings);
         } else {
           setAuthToken(null);
           setAuthMode(null);
@@ -217,10 +254,12 @@ export default function App() {
       }
     });
     return () => unsubscribe();
-  }, []);
+  }, [setUserIfChanged, setNotifSettingsIfChanged]);
+
+  const userId = user?.id ?? null;
 
   const loadMetadata = useCallback(async () => {
-    if (!user) return;
+    if (!userId) return;
     const [catRes, pmRes, notifRes] = await Promise.all([
       apiFetch<{ categories: CategoryItem[] }>('/api/categories'),
       apiFetch<{ paymentMethods: PaymentMethodItem[] }>('/api/payment-methods'),
@@ -229,10 +268,10 @@ export default function App() {
     setCategories(catRes.categories);
     setPaymentMethods(pmRes.paymentMethods);
     setNotifications(notifRes.notifications);
-  }, [user]);
+  }, [userId]);
 
   const loadDashboardAndAnalytics = useCallback(async () => {
-    if (!user) return;
+    if (!userId) return;
     setDashLoading(true);
     try {
       const qs = new URLSearchParams({ period });
@@ -249,14 +288,14 @@ export default function App() {
     } finally {
       setDashLoading(false);
     }
-  }, [user, period, customStart, customEnd]);
+  }, [userId, period, customStart, customEnd]);
 
   useEffect(() => {
-    if (user) {
-      loadMetadata();
-      loadDashboardAndAnalytics();
+    if (userId) {
+      void loadMetadata();
+      void loadDashboardAndAnalytics();
     }
-  }, [user, refreshKey, loadMetadata, loadDashboardAndAnalytics]);
+  }, [userId, refreshKey, loadMetadata, loadDashboardAndAnalytics]);
 
   const triggerRefresh = useCallback(() => {
     setRefreshKey((k) => k + 1);
@@ -264,40 +303,54 @@ export default function App() {
 
   // Real-time cross-device sync (Cloud Firestore onSnapshot OR Server SSE stream)
   useEffect(() => {
-    if (!user) return;
+    if (!userId) return;
     const mode = getAuthMode();
 
     if (mode === 'firebase' && auth.currentUser?.uid) {
       const uid = auth.currentUser.uid;
       const unsubFirebase = subscribeFirebaseWorkspace(uid, (snapshot) => {
-        setUser(snapshot.user);
-        setNotifSettings(snapshot.notificationSettings);
+        setUserIfChanged(snapshot.user);
+        setNotifSettingsIfChanged(snapshot.notificationSettings);
         triggerRefresh();
       });
       let activeRefresh = true;
-      const onVisibilityOrFocus = () => {
+      let hiddenAt = 0;
+      const syncIfNeeded = (forceNow: boolean) => {
         if (document.visibilityState !== 'visible' || auth.currentUser?.uid !== uid) return;
         const now = Date.now();
-        if (now - lastForegroundSyncRef.current < 4000) return;
+        if (!forceNow && now - lastForegroundSyncRef.current < 60000) return;
         lastForegroundSyncRef.current = now;
+        const prevSig = getWorkspaceSignatureSnapshot();
         void ensureFirebaseUserWorkspace(auth.currentUser, true)
           .then((ws) => {
             if (!activeRefresh) return;
-            setUser(ws.user);
-            setNotifSettings(ws.notificationSettings);
-            triggerRefresh();
+            setUserIfChanged(ws.user);
+            setNotifSettingsIfChanged(ws.notificationSettings);
+            const nextSig = getWorkspaceSignatureSnapshot();
+            if (prevSig !== nextSig) {
+              triggerRefresh();
+            }
           })
           .catch(() => {});
       };
-      window.addEventListener('focus', onVisibilityOrFocus);
-      window.addEventListener('online', onVisibilityOrFocus);
-      document.addEventListener('visibilitychange', onVisibilityOrFocus);
+      const onVisibilityChange = () => {
+        if (document.visibilityState === 'hidden') {
+          hiddenAt = Date.now();
+          return;
+        }
+        const awayMs = hiddenAt > 0 ? Date.now() - hiddenAt : 0;
+        if (awayMs > 60000) {
+          syncIfNeeded(true);
+        }
+      };
+      const onOnline = () => syncIfNeeded(true);
+      window.addEventListener('online', onOnline);
+      document.addEventListener('visibilitychange', onVisibilityChange);
       return () => {
         activeRefresh = false;
         unsubFirebase();
-        window.removeEventListener('focus', onVisibilityOrFocus);
-        window.removeEventListener('online', onVisibilityOrFocus);
-        document.removeEventListener('visibilitychange', onVisibilityOrFocus);
+        window.removeEventListener('online', onOnline);
+        document.removeEventListener('visibilitychange', onVisibilityChange);
       };
     }
 
@@ -305,8 +358,8 @@ export default function App() {
       return subscribeServerSyncEvents(() => {
         apiFetch<{ user: UserProfile; notificationSettings: NotificationSettings }>('/api/auth/me')
           .then((res) => {
-            setUser(res.user);
-            setNotifSettings(res.notificationSettings);
+            setUserIfChanged(res.user);
+            setNotifSettingsIfChanged(res.notificationSettings);
             void syncServerWorkspaceSnapshot();
             triggerRefresh();
           })
@@ -315,7 +368,7 @@ export default function App() {
     }
 
     return undefined;
-  }, [user?.id, triggerRefresh]);
+  }, [userId, triggerRefresh, setUserIfChanged, setNotifSettingsIfChanged]);
 
   // Close profile menu when clicking anywhere outside or pressing Escape
   useEffect(() => {
@@ -420,37 +473,35 @@ export default function App() {
 
   if (!user) {
     return (
-      <MotionConfig reducedMotion="user">
-        <div className="relative min-h-screen text-slate-900 dark:text-slate-100">
-          <InteractiveBackground />
-          <AuthScreen
-            onSuccess={(loggedInUser) => {
-              setUser(loggedInUser);
-              setSection('dashboard');
-              apiFetch<{ user: UserProfile; notificationSettings: NotificationSettings }>(
-                '/api/auth/me'
-              )
-                .then((res) => {
-                  setUser(res.user);
-                  setNotifSettings(res.notificationSettings);
-                })
-                .catch(() => {});
-              showToast(`Welcome, ${loggedInUser.name}!`);
-            }}
-          />
-          {toast && (
-            <motion.div
-              initial={{ opacity: 0, y: 12 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: 8 }}
-              role="status"
-              className="fixed bottom-5 right-5 z-50 rounded-xl bg-slate-900 px-4 py-2.5 text-xs font-semibold text-white shadow-lg dark:bg-emerald-600"
-            >
-              {toast}
-            </motion.div>
-          )}
-        </div>
-      </MotionConfig>
+      <div className="relative min-h-screen text-slate-900 dark:text-slate-100">
+        <InteractiveBackground />
+        <AuthScreen
+          onSuccess={(loggedInUser) => {
+            setUserIfChanged(loggedInUser);
+            setSection('dashboard');
+            apiFetch<{ user: UserProfile; notificationSettings: NotificationSettings }>(
+              '/api/auth/me'
+            )
+              .then((res) => {
+                setUserIfChanged(res.user);
+                setNotifSettingsIfChanged(res.notificationSettings);
+              })
+              .catch(() => {});
+            showToast(`Welcome, ${loggedInUser.name}!`);
+          }}
+        />
+        {toast && (
+          <motion.div
+            initial={{ opacity: 0, y: 12 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: 8 }}
+            role="status"
+            className="fixed bottom-5 right-5 z-50 rounded-xl bg-slate-900 px-4 py-2.5 text-xs font-semibold text-white shadow-lg dark:bg-emerald-600"
+          >
+            {toast}
+          </motion.div>
+        )}
+      </div>
     );
   }
 
@@ -494,12 +545,11 @@ export default function App() {
   );
 
   return (
-    <MotionConfig reducedMotion="user">
       <div className="relative min-h-screen text-slate-900 dark:text-slate-100 flex">
         <InteractiveBackground />
         {/* Desktop Sidebar */}
         <aside
-          className={`no-print relative z-20 hidden lg:flex flex-col border-r border-slate-200/80 bg-white/85 backdrop-blur-md transition-all duration-200 dark:border-slate-800/80 dark:bg-slate-900/85 ${
+          className={`no-print relative z-20 hidden lg:flex flex-col border-r border-slate-200/90 bg-white/95 transition-[width] duration-150 dark:border-slate-800/90 dark:bg-slate-900/95 ${
             sidebarCollapsed ? 'w-18' : 'w-60'
           } shrink-0`}
         >
@@ -592,7 +642,7 @@ export default function App() {
       {/* Main Content Shell */}
       <div className="relative z-10 flex min-w-0 flex-1 flex-col">
         {/* Top Navigation Bar */}
-        <header className="no-print sticky top-0 z-30 flex h-16 items-center justify-between gap-4 border-b border-slate-200/80 bg-white/85 px-4 backdrop-blur-md dark:border-slate-800/80 dark:bg-slate-900/85 sm:px-6">
+        <header className="no-print sticky top-0 z-30 flex h-16 items-center justify-between gap-4 border-b border-slate-200/90 bg-white/95 px-4 dark:border-slate-800/90 dark:bg-slate-900/95 sm:px-6">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
@@ -774,14 +824,7 @@ export default function App() {
 
         {/* Active View Content */}
         <main className="mx-auto w-full max-w-[1360px] flex-1 p-4 sm:p-6">
-          <AnimatePresence mode="wait">
-            <motion.div
-              key={section}
-              initial={{ opacity: 0, y: 8 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -6 }}
-              transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
-            >
+          <div key={section}>
           {section === 'dashboard' && (
             <DashboardPage
               user={user}
@@ -912,8 +955,7 @@ export default function App() {
               onToast={showToast}
             />
           )}
-            </motion.div>
-          </AnimatePresence>
+          </div>
         </main>
       </div>
 
@@ -933,20 +975,20 @@ export default function App() {
 
       {/* Optional Account Switcher Modal */}
       {accountModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-xs">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4">
           <div className="relative max-h-[92vh] w-full max-w-4xl overflow-y-auto rounded-2xl">
             <button
               type="button"
               onClick={() => setAccountModalOpen(false)}
               aria-label="Close account switcher"
-              className="absolute right-4 top-4 z-10 rounded-lg bg-white/90 p-1.5 text-slate-600 shadow-xs hover:text-slate-900 dark:bg-slate-800/90 dark:text-slate-300"
+              className="absolute right-4 top-4 z-10 rounded-lg bg-white/95 p-1.5 text-slate-600 shadow-xs hover:text-slate-900 dark:bg-slate-800/95 dark:text-slate-300"
             >
               <X className="h-5 w-5" />
             </button>
             <AuthScreen
               embedded
               onSuccess={(loggedInUser) => {
-                setUser(loggedInUser);
+                setUserIfChanged(loggedInUser);
                 setAccountModalOpen(false);
                 setSection('dashboard');
                 triggerRefresh();
@@ -970,6 +1012,5 @@ export default function App() {
         </motion.div>
       )}
     </div>
-    </MotionConfig>
   );
 }

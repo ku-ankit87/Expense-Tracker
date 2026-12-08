@@ -53,8 +53,9 @@ app.set('trust proxy', 1);
 app.use(express.json({ limit: '50mb' }));
 
 const syncSubscribers = new Map<number, Set<express.Response>>();
+const lastSyncOriginByUser = new Map<number, string | null>();
 
-function bumpUserWorkspaceVersion(userId: number): number {
+function bumpUserWorkspaceVersion(userId: number, originClientId?: string | null): number {
   let nextVersion = 1;
   try {
     db.prepare(
@@ -67,11 +68,19 @@ function bumpUserWorkspaceVersion(userId: number): number {
   } catch {
     // ignore if user was just deleted
   }
+  const cleanOrigin =
+    typeof originClientId === 'string' && originClientId.trim()
+      ? originClientId.trim().slice(0, 80)
+      : null;
+  lastSyncOriginByUser.set(userId, cleanOrigin);
   checkpointDatabase();
 
   const subs = syncSubscribers.get(userId);
   if (subs && subs.size > 0) {
-    const payload = `event: sync\ndata: ${JSON.stringify({ version: nextVersion })}\n\n`;
+    const payload = `event: sync\ndata: ${JSON.stringify({
+      version: nextVersion,
+      originClientId: cleanOrigin,
+    })}\n\n`;
     for (const clientRes of subs) {
       try {
         clientRes.write(payload);
@@ -95,12 +104,13 @@ app.use('/api', (req, res, next) => {
     next();
     return;
   }
+  const originHeader = req.get('X-Client-Id') || null;
   res.on('finish', () => {
     const uid = (req as AuthedRequest).user?.id;
     if (!uid || res.statusCode >= 400 || SKIP_VERSION_BUMP_PATHS.has(req.path)) {
       return;
     }
-    bumpUserWorkspaceVersion(uid);
+    bumpUserWorkspaceVersion(uid, originHeader);
   });
   next();
 });
@@ -493,7 +503,10 @@ app.get('/api/sync/version', requireAuth, (req: AuthedRequest, res) => {
   const row = db
     .prepare(`SELECT COALESCE(workspace_version, 1) AS version FROM users WHERE id = ?`)
     .get(req.user!.id) as { version: number } | undefined;
-  res.json({ version: Number(row?.version ?? 1) });
+  res.json({
+    version: Number(row?.version ?? 1),
+    originClientId: lastSyncOriginByUser.get(req.user!.id) ?? null,
+  });
 });
 
 app.get('/api/sync/events', requireAuth, (req: AuthedRequest, res) => {

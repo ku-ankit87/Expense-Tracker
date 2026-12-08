@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Download, FileSpreadsheet, FileText, Printer } from 'lucide-react';
 import { apiFetch, formatDisplayDate, formatMoney } from '../lib/api';
 import { exportReportCsv, exportReportExcel, exportReportPdf } from '../lib/export';
@@ -22,25 +22,32 @@ export function ReportsPage({ user, refreshKey }: ReportsPageProps) {
   const [dash, setDash] = useState<DashboardResponse | null>(null);
   const [analytics, setAnalytics] = useState<AnalyticsResponse | null>(null);
   const [transactions, setTransactions] = useState<TransactionItem[]>([]);
+  const loadSeqRef = useRef(0);
 
   const loadReport = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     const qs = new URLSearchParams({ period });
     if (period === 'custom') {
       qs.set('start', customStart);
       qs.set('end', customEnd);
     }
-    const [dRes, aRes, tRes] = await Promise.all([
-      apiFetch<DashboardResponse>(`/api/dashboard?${qs.toString()}`),
-      apiFetch<AnalyticsResponse>(`/api/analytics?${qs.toString()}`),
-      apiFetch<{ transactions: TransactionItem[] }>(`/api/transactions?${qs.toString()}&pageSize=100`),
-    ]);
-    setDash(dRes);
-    setAnalytics(aRes);
-    setTransactions(tRes.transactions);
+    try {
+      const [dRes, aRes, tRes] = await Promise.all([
+        apiFetch<DashboardResponse>(`/api/dashboard?${qs.toString()}`),
+        apiFetch<AnalyticsResponse>(`/api/analytics?${qs.toString()}`),
+        apiFetch<{ transactions: TransactionItem[] }>(`/api/transactions?${qs.toString()}&pageSize=100`),
+      ]);
+      if (seq !== loadSeqRef.current) return;
+      setDash(dRes);
+      setAnalytics(aRes);
+      setTransactions(tRes.transactions);
+    } catch {
+      // ignore transient error
+    }
   }, [period, customStart, customEnd]);
 
   useEffect(() => {
-    loadReport();
+    void loadReport();
   }, [loadReport, refreshKey]);
 
   const payload = dash && analytics

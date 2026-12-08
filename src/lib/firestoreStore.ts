@@ -55,6 +55,49 @@ let cachedWorkspace: WorkspaceState | null = null;
 let loadPromise: Promise<WorkspaceState> | null = null;
 let demoStateCache: WorkspaceState | null = null;
 let demoLoadPromise: Promise<WorkspaceState> | null = null;
+let localMutationDepth = 0;
+let lastLocalMutationAt = 0;
+
+function computeWorkspaceSignature(ws: WorkspaceState): string {
+  const txSum = ws.transactions.reduce((acc, t) => acc + t.amount, 0);
+  const txHead = ws.transactions[0]?.id ?? '';
+  const txTail = ws.transactions[ws.transactions.length - 1]?.id ?? '';
+  const budgetSum = ws.budgets.reduce((acc, b) => acc + b.amount, 0);
+  const goalSum = ws.savingsGoals.reduce((acc, g) => acc + g.saved + g.target, 0);
+  const unreadNotif = ws.notifications.filter((n) => !n.is_read).length;
+  return [
+    ws.user.name,
+    ws.user.username ?? '',
+    ws.user.avatarUrl ?? '',
+    ws.user.currency,
+    ws.user.date_format,
+    ws.user.theme,
+    ws.user.openingBalance,
+    ws.user.dailyLimit,
+    JSON.stringify(ws.notificationSettings),
+    ws.categories.length,
+    ws.paymentMethods.length,
+    ws.transactions.length,
+    txSum.toFixed(2),
+    txHead,
+    txTail,
+    ws.budgets.length,
+    budgetSum.toFixed(2),
+    ws.savingsGoals.length,
+    goalSum.toFixed(2),
+    ws.savingsHistory.length,
+    ws.recurringTransactions.length,
+    ws.challenges.length,
+    ws.assets.length,
+    ws.liabilities.length,
+    ws.notifications.length,
+    unreadNotif,
+  ].join('|');
+}
+
+export function getWorkspaceSignatureSnapshot(): string | null {
+  return cachedWorkspace ? computeWorkspaceSignature(cachedWorkspace) : null;
+}
 
 export function clearStoreCache(): void {
   cachedUid = null;
@@ -62,6 +105,8 @@ export function clearStoreCache(): void {
   loadPromise = null;
   demoStateCache = null;
   demoLoadPromise = null;
+  localMutationDepth = 0;
+  lastLocalMutationAt = 0;
 }
 
 export function isDemoModeActive(): boolean {
@@ -587,12 +632,22 @@ export function subscribeFirebaseWorkspace(
 
   let disposed = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
+  let lastNotifiedSignature = cachedWorkspace ? computeWorkspaceSignature(cachedWorkspace) : '';
 
   const scheduleNotify = () => {
     if (disposed || !cachedWorkspace || cachedUid !== uid) return;
+    if (localMutationDepth > 0 || Date.now() - lastLocalMutationAt < 1800) {
+      lastNotifiedSignature = computeWorkspaceSignature(cachedWorkspace);
+      return;
+    }
+    const nextSig = computeWorkspaceSignature(cachedWorkspace);
+    if (nextSig === lastNotifiedSignature) return;
     if (timer) clearTimeout(timer);
     timer = setTimeout(() => {
       if (disposed || !cachedWorkspace || cachedUid !== uid) return;
+      const latestSig = computeWorkspaceSignature(cachedWorkspace);
+      if (latestSig === lastNotifiedSignature) return;
+      lastNotifiedSignature = latestSig;
       onRemoteUpdate({
         user: cachedWorkspace.user,
         notificationSettings: cachedWorkspace.notificationSettings,
@@ -609,6 +664,7 @@ export function subscribeFirebaseWorkspace(
       doc(db, 'users', uid),
       (snap) => {
         if (disposed || cachedUid !== uid || !cachedWorkspace || !snap.exists()) return;
+        if (snap.metadata.hasPendingWrites || localMutationDepth > 0) return;
         const mapped = mapUserFields(uid, snap.data(), cachedWorkspace.user.email);
         cachedWorkspace.user = mapped.user;
         cachedWorkspace.notificationSettings = mapped.notificationSettings;
@@ -639,6 +695,7 @@ export function subscribeFirebaseWorkspace(
         q,
         (snap) => {
           if (disposed || cachedUid !== uid || !cachedWorkspace) return;
+          if (snap.metadata.hasPendingWrites || localMutationDepth > 0) return;
           applyDocs(snap.docs.map((d) => ({ id: d.id, data: d.data() })));
           if (initial) {
             initial = false;
@@ -828,6 +885,25 @@ function parseBody(options: RequestInit): Record<string, unknown> {
 }
 
 export async function handleWorkspaceApiRequest<T = unknown>(
+  url: string,
+  options: RequestInit = {}
+): Promise<T> {
+  const method = (options.method || 'GET').toUpperCase();
+  const isMutation = method !== 'GET' && method !== 'HEAD';
+  if (isMutation) {
+    localMutationDepth += 1;
+  }
+  try {
+    return await executeWorkspaceApiRequest<T>(url, options);
+  } finally {
+    if (isMutation) {
+      localMutationDepth = Math.max(0, localMutationDepth - 1);
+      lastLocalMutationAt = Date.now();
+    }
+  }
+}
+
+async function executeWorkspaceApiRequest<T = unknown>(
   url: string,
   options: RequestInit = {}
 ): Promise<T> {

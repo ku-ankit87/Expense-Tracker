@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -39,6 +39,7 @@ export function InsightsPage({
 }: InsightsPageProps) {
   const [insights, setInsights] = useState<InsightsPayload | null>(null);
   const [loadingInsights, setLoadingInsights] = useState(true);
+  const insightsSeqRef = useRef(0);
 
   // Receipt OCR Workbench state
   const [scanning, setScanning] = useState(false);
@@ -53,7 +54,10 @@ export function InsightsPage({
     rawText: '',
   });
 
-  const expenseCategories = categories.filter((c) => c.type === 'expense');
+  const expenseCategories = useMemo(
+    () => categories.filter((c) => c.type === 'expense'),
+    [categories]
+  );
 
   useEffect(() => {
     if (!ocrForm.categoryId && expenseCategories.length > 0) {
@@ -65,17 +69,21 @@ export function InsightsPage({
   }, [expenseCategories, paymentMethods, ocrForm.categoryId, ocrForm.paymentMethodId]);
 
   const loadInsights = useCallback(async () => {
+    const seq = ++insightsSeqRef.current;
     setLoadingInsights(true);
     try {
       const res = await apiFetch<InsightsPayload>('/api/insights');
+      if (seq !== insightsSeqRef.current) return;
       setInsights(res);
     } finally {
-      setLoadingInsights(false);
+      if (seq === insightsSeqRef.current) {
+        setLoadingInsights(false);
+      }
     }
   }, []);
 
   useEffect(() => {
-    loadInsights();
+    void loadInsights();
   }, [loadInsights, refreshKey]);
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {

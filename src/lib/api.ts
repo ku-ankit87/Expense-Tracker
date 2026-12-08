@@ -66,9 +66,18 @@ function normalizeServerIds<T>(value: T): T {
   return value;
 }
 
+const TAB_CLIENT_ID =
+  typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `tab_${Math.random().toString(36).slice(2)}_${Date.now().toString(36)}`;
+
+let snapshotSyncInFlight: Promise<void> | null = null;
+let snapshotSyncQueued = false;
+
 async function serverFetch<T = unknown>(url: string, options: RequestInit = {}): Promise<T> {
   const headers = new Headers(options.headers);
   headers.set('X-Requested-With', 'PennyWise');
+  headers.set('X-Client-Id', TAB_CLIENT_ID);
   if (options.body && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
@@ -93,19 +102,41 @@ export async function syncServerWorkspaceSnapshot(credentials?: {
   recoveryPin?: string;
 }): Promise<void> {
   if (currentAuthMode !== 'server') return;
-  try {
-    const activeEmail = getPersistedActiveEmail();
-    const excludeReceiptIds = activeEmail ? await getVaultKnownReceiptIds(activeEmail) : [];
-    const res = await serverFetch<{ snapshot: ServerWorkspaceSnapshot }>('/api/workspace/snapshot', {
-      method: 'POST',
-      body: JSON.stringify({ excludeReceiptIds }),
-    });
-    if (res?.snapshot?.user?.email) {
-      await saveWorkspaceToVault(res.snapshot, credentials);
-    }
-  } catch {
-    // Ignore transient sync failures; next successful mutation retries
+  if (snapshotSyncInFlight && !credentials) {
+    snapshotSyncQueued = true;
+    return snapshotSyncInFlight;
   }
+
+  const runOnce = async () => {
+    try {
+      const activeEmail = getPersistedActiveEmail();
+      const excludeReceiptIds = activeEmail ? await getVaultKnownReceiptIds(activeEmail) : [];
+      const res = await serverFetch<{ snapshot: ServerWorkspaceSnapshot }>('/api/workspace/snapshot', {
+        method: 'POST',
+        body: JSON.stringify({ excludeReceiptIds }),
+      });
+      if (res?.snapshot?.user?.email) {
+        await saveWorkspaceToVault(res.snapshot, credentials);
+      }
+    } catch {
+      // Ignore transient sync failures; next successful mutation retries
+    }
+  };
+
+  if (credentials) {
+    return runOnce();
+  }
+
+  snapshotSyncInFlight = (async () => {
+    do {
+      snapshotSyncQueued = false;
+      await runOnce();
+    } while (snapshotSyncQueued && currentAuthMode === 'server');
+  })().finally(() => {
+    snapshotSyncInFlight = null;
+  });
+
+  return snapshotSyncInFlight;
 }
 
 export function subscribeServerSyncEvents(onRemoteSync: () => void): () => void {
@@ -115,7 +146,7 @@ export function subscribeServerSyncEvents(onRemoteSync: () => void): () => void 
   let lastKnownVersion: number | null = null;
   let retryDelayMs = 2000;
 
-  const notifyIfChanged = (version: number) => {
+  const notifyIfChanged = (version: number, originClientId?: string | null) => {
     if (!Number.isFinite(version)) return;
     if (lastKnownVersion === null) {
       lastKnownVersion = version;
@@ -123,6 +154,9 @@ export function subscribeServerSyncEvents(onRemoteSync: () => void): () => void 
     }
     if (version !== lastKnownVersion) {
       lastKnownVersion = version;
+      if (originClientId && originClientId === TAB_CLIENT_ID) {
+        return;
+      }
       onRemoteSync();
     }
   };
@@ -164,9 +198,12 @@ export function subscribeServerSyncEvents(onRemoteSync: () => void): () => void 
           for (const line of frame.split('\n')) {
             if (line.startsWith('data:')) {
               try {
-                const payload = JSON.parse(line.slice(5).trim()) as { version?: number };
+                const payload = JSON.parse(line.slice(5).trim()) as {
+                  version?: number;
+                  originClientId?: string | null;
+                };
                 if (typeof payload.version === 'number') {
-                  notifyIfChanged(payload.version);
+                  notifyIfChanged(payload.version, payload.originClientId);
                 }
               } catch {
                 // ignore malformed frame
@@ -192,8 +229,10 @@ export function subscribeServerSyncEvents(onRemoteSync: () => void): () => void 
     if (disposed || currentAuthMode !== 'server' || checkingVersion) return;
     checkingVersion = true;
     try {
-      const res = await serverFetch<{ version: number }>('/api/sync/version');
-      notifyIfChanged(res.version);
+      const res = await serverFetch<{ version: number; originClientId?: string | null }>(
+        '/api/sync/version'
+      );
+      notifyIfChanged(res.version, res.originClientId);
     } catch {
       // ignore offline check
     } finally {
@@ -406,7 +445,7 @@ export async function apiFetch<T = unknown>(
       method !== 'HEAD' &&
       !SKIP_SYNC_PATHS.has(pathname)
     ) {
-      await syncServerWorkspaceSnapshot();
+      void syncServerWorkspaceSnapshot();
     }
     return result;
   }

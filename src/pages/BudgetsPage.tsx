@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Flame, Plus, Trash2 } from 'lucide-react';
 import { BudgetSlider } from '../components/BudgetSlider';
 import { apiFetch, formatMoney } from '../lib/api';
@@ -29,24 +29,34 @@ export function BudgetsPage({
 }: BudgetsPageProps) {
   const [budgets, setBudgets] = useState<BudgetItem[]>([]);
   const [loading, setLoading] = useState(true);
+  const [hasLoadedOnce, setHasLoadedOnce] = useState(false);
   const [periodType, setPeriodType] = useState<'weekly' | 'daily' | 'category'>('category');
   const [categoryId, setCategoryId] = useState<string>('');
   const [amount, setAmount] = useState('');
+  const loadSeqRef = useRef(0);
 
-  const expenseCategories = categories.filter((c) => c.type === 'expense');
+  const expenseCategories = useMemo(
+    () => categories.filter((c) => c.type === 'expense'),
+    [categories]
+  );
 
   const loadBudgets = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     try {
       const res = await apiFetch<{ budgets: BudgetItem[] }>('/api/budgets');
+      if (seq !== loadSeqRef.current) return;
       setBudgets(res.budgets);
+      setHasLoadedOnce(true);
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, []);
 
   useEffect(() => {
-    loadBudgets();
+    void loadBudgets();
   }, [loadBudgets, refreshKey]);
 
   useEffect(() => {
@@ -205,7 +215,7 @@ export function BudgetsPage({
 
         {/* Budget Progress Cards */}
         <div className="space-y-3 lg:col-span-8">
-          {loading ? (
+          {loading && !hasLoadedOnce ? (
             <div className="rounded-2xl border border-slate-200 bg-white p-8 text-center text-xs text-slate-400 dark:border-slate-800 dark:bg-slate-900">
               Loading budgets...
             </div>

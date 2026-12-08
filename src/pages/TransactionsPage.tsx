@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
   Image as ImageIcon,
@@ -54,6 +54,11 @@ export function TransactionsPage({
   const [minAmount, setMinAmount] = useState('');
   const [maxAmount, setMaxAmount] = useState('');
   const [search, setSearch] = useState(externalSearch);
+  const [debouncedQuery, setDebouncedQuery] = useState({
+    search: externalSearch,
+    minAmount: '',
+    maxAmount: '',
+  });
   const [sortBy, setSortBy] = useState<'date' | 'amount'>('date');
   const [sortDir, setSortDir] = useState<'desc' | 'asc'>('desc');
   const [page, setPage] = useState(1);
@@ -65,10 +70,19 @@ export function TransactionsPage({
     }
   }, [externalSearch]);
 
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedQuery({ search, minAmount, maxAmount });
+    }, 150);
+    return () => clearTimeout(timer);
+  }, [search, minAmount, maxAmount]);
+
   const [transactions, setTransactions] = useState<TransactionItem[]>([]);
   const [totals, setTotals] = useState({ income: 0, expenses: 0, netBalance: 0, count: 0 });
   const [totalPages, setTotalPages] = useState(1);
+  const [hasLoadedOnce, setHasLoadedOnce] = useState(false);
   const [loading, setLoading] = useState(true);
+  const txSeqRef = useRef(0);
 
   // Recurring bills state
   const [recurring, setRecurring] = useState<RecurringItem[]>([]);
@@ -82,6 +96,7 @@ export function TransactionsPage({
   });
 
   const loadTransactions = useCallback(async () => {
+    const seq = ++txSeqRef.current;
     setLoading(true);
     try {
       const qs = new URLSearchParams({
@@ -98,9 +113,9 @@ export function TransactionsPage({
       }
       if (categoryId) qs.set('categoryId', categoryId);
       if (paymentMethodId) qs.set('paymentMethodId', paymentMethodId);
-      if (minAmount) qs.set('minAmount', minAmount);
-      if (maxAmount) qs.set('maxAmount', maxAmount);
-      if (search.trim()) qs.set('search', search.trim());
+      if (debouncedQuery.minAmount) qs.set('minAmount', debouncedQuery.minAmount);
+      if (debouncedQuery.maxAmount) qs.set('maxAmount', debouncedQuery.maxAmount);
+      if (debouncedQuery.search.trim()) qs.set('search', debouncedQuery.search.trim());
 
       const res = await apiFetch<{
         transactions: TransactionItem[];
@@ -108,11 +123,15 @@ export function TransactionsPage({
         pagination: { totalPages: number };
       }>(`/api/transactions?${qs.toString()}`);
 
+      if (seq !== txSeqRef.current) return;
       setTransactions(res.transactions);
       setTotals(res.totals);
       setTotalPages(res.pagination.totalPages);
+      setHasLoadedOnce(true);
     } finally {
-      setLoading(false);
+      if (seq === txSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [
     period,
@@ -121,23 +140,28 @@ export function TransactionsPage({
     type,
     categoryId,
     paymentMethodId,
-    minAmount,
-    maxAmount,
-    search,
+    debouncedQuery,
     sortBy,
     sortDir,
     page,
   ]);
 
   const loadRecurring = useCallback(async () => {
-    const res = await apiFetch<{ recurring: RecurringItem[] }>('/api/recurring');
-    setRecurring(res.recurring);
+    try {
+      const res = await apiFetch<{ recurring: RecurringItem[] }>('/api/recurring');
+      setRecurring(res.recurring);
+    } catch {
+      // ignore transient error
+    }
   }, []);
 
   useEffect(() => {
-    loadTransactions();
-    loadRecurring();
-  }, [loadTransactions, loadRecurring, refreshKey]);
+    void loadTransactions();
+  }, [loadTransactions, refreshKey]);
+
+  useEffect(() => {
+    void loadRecurring();
+  }, [loadRecurring, refreshKey]);
 
   const handleDelete = async (id: string) => {
     if (!window.confirm('Delete this transaction permanently?')) return;
@@ -423,7 +447,7 @@ export function TransactionsPage({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {loading ? (
+                  {loading && !hasLoadedOnce ? (
                     <tr>
                       <td colSpan={6} className="px-4 py-10 text-center text-slate-400">
                         Loading transactions...

@@ -11,7 +11,6 @@ import {
   TrendingUp,
   Wallet,
 } from 'lucide-react';
-import { motion } from 'motion/react';
 import type { ChartConfiguration } from 'chart.js';
 import { BudgetSlider } from '../components/BudgetSlider';
 import { ChartJsCanvas } from '../components/ChartJsCanvas';
@@ -242,7 +241,7 @@ export function DashboardPage({
   return (
     <div className="space-y-6">
       {/* MAIN HERO SECTION – SPENDING OVERVIEW */}
-      <section className="rounded-2xl border border-slate-200/90 bg-white/90 p-5 shadow-xs backdrop-blur-md transition-colors dark:border-slate-800/90 dark:bg-slate-900/90 sm:p-7">
+      <section className="rounded-2xl border border-slate-200/90 bg-white/95 p-5 shadow-xs transition-colors dark:border-slate-800/90 dark:bg-slate-900/95 sm:p-7">
         {/* Top Filter Row */}
         <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-100 pb-4 dark:border-slate-800">
           <div>
@@ -418,11 +417,7 @@ export function DashboardPage({
 
       {/* 4 SECONDARY FINANCIAL CARDS */}
       <section className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
-        <motion.div
-          whileHover={{ y: -2 }}
-          transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
-          className="rounded-xl border border-slate-200/90 bg-white/90 p-5 backdrop-blur-md transition-colors dark:border-slate-800/90 dark:bg-slate-900/90"
-        >
+        <div className="rounded-xl border border-slate-200/90 bg-white/95 p-5 transition-transform duration-150 hover:-translate-y-0.5 dark:border-slate-800/90 dark:bg-slate-900/95">
           <div className="flex items-center justify-between">
             <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
               Total Income
@@ -452,13 +447,9 @@ export function DashboardPage({
               </>
             )}
           </div>
-        </motion.div>
+        </div>
 
-        <motion.div
-          whileHover={{ y: -2 }}
-          transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
-          className="rounded-xl border border-slate-200/90 bg-white/90 p-5 backdrop-blur-md transition-colors dark:border-slate-800/90 dark:bg-slate-900/90"
-        >
+        <div className="rounded-xl border border-slate-200/90 bg-white/95 p-5 transition-transform duration-150 hover:-translate-y-0.5 dark:border-slate-800/90 dark:bg-slate-900/95">
           <div className="flex items-center justify-between">
             <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
               Total Expenses
@@ -488,13 +479,9 @@ export function DashboardPage({
               </>
             )}
           </div>
-        </motion.div>
+        </div>
 
-        <motion.div
-          whileHover={{ y: -2 }}
-          transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
-          className="rounded-xl border border-slate-200/90 bg-white/90 p-5 backdrop-blur-md transition-colors dark:border-slate-800/90 dark:bg-slate-900/90"
-        >
+        <div className="rounded-xl border border-slate-200/90 bg-white/95 p-5 transition-transform duration-150 hover:-translate-y-0.5 dark:border-slate-800/90 dark:bg-slate-900/95">
           <div className="flex items-center justify-between">
             <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
               Remaining Balance
@@ -509,13 +496,9 @@ export function DashboardPage({
           <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
             Opening balance + net cashflow
           </p>
-        </motion.div>
+        </div>
 
-        <motion.div
-          whileHover={{ y: -2 }}
-          transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
-          className="rounded-xl border border-slate-200/90 bg-white/90 p-5 backdrop-blur-md transition-colors dark:border-slate-800/90 dark:bg-slate-900/90"
-        >
+        <div className="rounded-xl border border-slate-200/90 bg-white/95 p-5 transition-transform duration-150 hover:-translate-y-0.5 dark:border-slate-800/90 dark:bg-slate-900/95">
           <div className="flex items-center justify-between">
             <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
               Total Savings
@@ -534,7 +517,7 @@ export function DashboardPage({
               Goals: {formatMoney(summary.savingsGoalsTotal, user.currency)}
             </span>
           </div>
-        </motion.div>
+        </div>
       </section>
 
       {/* INTERACTIVE UIVERSE MONTHLY BUDGET SLIDER */}
@@ -620,7 +603,7 @@ export function DashboardPage({
       {/* CATEGORY BREAKDOWN + RECENT TRANSACTIONS */}
       <section className="grid grid-cols-1 gap-6 xl:grid-cols-12">
         {/* Category-wise spending breakdown */}
-        <div className="rounded-2xl border border-slate-200/90 bg-white/90 p-5 backdrop-blur-md dark:border-slate-800/90 dark:bg-slate-900/90 xl:col-span-5">
+        <div className="rounded-2xl border border-slate-200/90 bg-white/95 p-5 dark:border-slate-800/90 dark:bg-slate-900/95 xl:col-span-5">
           <div className="flex items-center justify-between pb-4">
             <div>
               <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
@@ -661,11 +644,8 @@ export function DashboardPage({
                   </div>
                 </div>
                 <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
-                  <motion.div
-                    initial={{ scaleX: 0 }}
-                    animate={{ scaleX: 1 }}
-                    transition={{ duration: 0.45, ease: [0.16, 1, 0.3, 1] }}
-                    className="h-full origin-left rounded-full"
+                  <div
+                    className="h-full rounded-full transition-[width] duration-200"
                     style={{
                       width: `${Math.min(100, cat.percentage)}%`,
                       backgroundColor: cat.color,
@@ -678,7 +658,7 @@ export function DashboardPage({
         </div>
 
         {/* Recent transactions */}
-        <div className="rounded-2xl border border-slate-200/90 bg-white/90 p-5 backdrop-blur-md dark:border-slate-800/90 dark:bg-slate-900/90 xl:col-span-7">
+        <div className="rounded-2xl border border-slate-200/90 bg-white/95 p-5 dark:border-slate-800/90 dark:bg-slate-900/95 xl:col-span-7">
           <div className="flex items-center justify-between pb-4">
             <div>
               <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
@@ -713,16 +693,12 @@ export function DashboardPage({
             </div>
           ) : (
             <div className="divide-y divide-slate-100 dark:divide-slate-800">
-              {recentTransactions.map((tx, idx) => (
-                <motion.button
+              {recentTransactions.map((tx) => (
+                <button
                   key={tx.id}
                   type="button"
-                  initial={{ opacity: 0, y: 6 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  transition={{ duration: 0.2, delay: Math.min(idx * 0.03, 0.18) }}
-                  whileHover={{ x: 3 }}
                   onClick={() => onEditTransaction(tx)}
-                  className="flex w-full items-center justify-between gap-4 py-3 text-left transition-colors hover:bg-slate-50/70 dark:hover:bg-slate-800/40 px-2 rounded-lg"
+                  className="flex w-full items-center justify-between gap-4 py-3 text-left transition-all duration-150 hover:translate-x-0.5 hover:bg-slate-50/70 dark:hover:bg-slate-800/40 px-2 rounded-lg"
                 >
                   <div className="flex min-w-0 items-center gap-3">
                     <span
@@ -770,7 +746,7 @@ export function DashboardPage({
                     </div>
                     <span className="text-[11px] capitalize text-slate-400">{tx.type}</span>
                   </div>
-                </motion.button>
+                </button>
               ))}
             </div>
           )}

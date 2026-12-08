@@ -8,7 +8,8 @@ export function InteractiveBackground() {
     if (!el) return;
 
     const prefersReduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    if (prefersReduced) return;
+    const isCoarsePointer = window.matchMedia('(pointer: coarse)').matches;
+    if (prefersReduced || isCoarsePointer) return;
 
     let rafId = 0;
     let targetX = 50;
@@ -16,27 +17,38 @@ export function InteractiveBackground() {
     let currentX = 50;
     let currentY = 30;
 
-    const onMove = (e: PointerEvent) => {
-      targetX = (e.clientX / window.innerWidth) * 100;
-      targetY = (e.clientY / window.innerHeight) * 100;
-    };
-
     const tick = () => {
-      currentX += (targetX - currentX) * 0.08;
-      currentY += (targetY - currentY) * 0.08;
-      el.style.setProperty('--pw-mx', `${currentX.toFixed(2)}%`);
-      el.style.setProperty('--pw-my', `${currentY.toFixed(2)}%`);
-      el.style.setProperty('--pw-px', `${((currentX - 50) * 0.45).toFixed(2)}px`);
-      el.style.setProperty('--pw-py', `${((currentY - 50) * 0.45).toFixed(2)}px`);
+      const dx = targetX - currentX;
+      const dy = targetY - currentY;
+      currentX += dx * 0.14;
+      currentY += dy * 0.14;
+
+      el.style.setProperty('--pw-mx', `${currentX.toFixed(1)}%`);
+      el.style.setProperty('--pw-my', `${currentY.toFixed(1)}%`);
+      el.style.setProperty('--pw-px', `${((currentX - 50) * 0.4).toFixed(1)}px`);
+      el.style.setProperty('--pw-py', `${((currentY - 50) * 0.4).toFixed(1)}px`);
+
+      if (Math.abs(dx) < 0.08 && Math.abs(dy) < 0.08) {
+        rafId = 0;
+        return;
+      }
       rafId = requestAnimationFrame(tick);
     };
 
+    const onMove = (e: PointerEvent) => {
+      if (e.pointerType && e.pointerType !== 'mouse') return;
+      targetX = (e.clientX / Math.max(1, window.innerWidth)) * 100;
+      targetY = (e.clientY / Math.max(1, window.innerHeight)) * 100;
+      if (!rafId) {
+        rafId = requestAnimationFrame(tick);
+      }
+    };
+
     window.addEventListener('pointermove', onMove, { passive: true });
-    rafId = requestAnimationFrame(tick);
 
     return () => {
       window.removeEventListener('pointermove', onMove);
-      cancelAnimationFrame(rafId);
+      if (rafId) cancelAnimationFrame(rafId);
     };
   }, []);
 
@@ -44,7 +56,7 @@ export function InteractiveBackground() {
     <div
       ref={containerRef}
       aria-hidden="true"
-      className="pointer-events-none fixed inset-0 z-0 overflow-hidden bg-slate-50 transition-colors duration-300 dark:bg-slate-950"
+      className="pointer-events-none fixed inset-0 z-0 overflow-hidden bg-slate-50 transition-colors duration-200 dark:bg-slate-950"
       style={
         {
           '--pw-mx': '50%',
@@ -66,32 +78,33 @@ export function InteractiveBackground() {
 
       {/* Interactive pointer-reactive emerald/teal spotlight */}
       <div
-        className="absolute inset-0 transition-opacity duration-300"
+        className="absolute inset-0"
         style={{
           background:
-            'radial-gradient(640px circle at var(--pw-mx) var(--pw-my), rgba(16, 185, 129, 0.14), rgba(13, 148, 136, 0.06) 40%, transparent 72%)',
+            'radial-gradient(640px circle at var(--pw-mx) var(--pw-my), rgba(16, 185, 129, 0.12), rgba(13, 148, 136, 0.05) 42%, transparent 72%)',
         }}
       />
 
-      {/* Ambient top-right emerald aura with parallax */}
+      {/* Ambient top-right emerald aura with compositor-only transform */}
       <div
-        className="absolute -right-28 -top-28 h-[460px] w-[460px] rounded-full blur-3xl opacity-50 dark:opacity-30"
+        className="absolute -right-28 -top-28 h-[480px] w-[480px] rounded-full opacity-55 dark:opacity-30"
         style={{
           background:
-            'radial-gradient(circle, rgba(16, 185, 129, 0.24) 0%, rgba(13, 148, 136, 0.08) 60%, transparent 80%)',
+            'radial-gradient(circle, rgba(16, 185, 129, 0.18) 0%, rgba(13, 148, 136, 0.07) 45%, transparent 72%)',
           transform: 'translate3d(var(--pw-px), var(--pw-py), 0)',
         }}
       />
 
-      {/* Ambient bottom-left teal/indigo aura with counter-parallax */}
+      {/* Ambient bottom-left teal aura with counter-parallax */}
       <div
-        className="absolute -bottom-32 -left-24 h-[440px] w-[440px] rounded-full blur-3xl opacity-45 dark:opacity-25"
+        className="absolute -bottom-32 -left-24 h-[460px] w-[460px] rounded-full opacity-50 dark:opacity-25"
         style={{
           background:
-            'radial-gradient(circle, rgba(13, 148, 136, 0.22) 0%, rgba(2, 132, 199, 0.08) 60%, transparent 80%)',
+            'radial-gradient(circle, rgba(13, 148, 136, 0.16) 0%, rgba(2, 132, 199, 0.06) 45%, transparent 72%)',
           transform: 'translate3d(calc(var(--pw-px) * -0.8), calc(var(--pw-py) * -0.8), 0)',
         }}
       />
     </div>
   );
 }
+

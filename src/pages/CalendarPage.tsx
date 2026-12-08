@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 import { apiFetch, formatDisplayDate, formatMoney } from '../lib/api';
 import type { TransactionItem, UserProfile } from '../types';
@@ -20,16 +20,23 @@ export function CalendarPage({ user, refreshKey }: CalendarPageProps) {
   const [month, setMonth] = useState(now.getMonth() + 1);
   const [daysData, setDaysData] = useState<Record<string, DaySummary>>({});
   const [selectedDate, setSelectedDate] = useState<string>(now.toISOString().slice(0, 10));
+  const loadSeqRef = useRef(0);
 
   const loadCalendar = useCallback(async () => {
-    const res = await apiFetch<{ days: Record<string, DaySummary> }>(
-      `/api/calendar?year=${year}&month=${month}`
-    );
-    setDaysData(res.days);
+    const seq = ++loadSeqRef.current;
+    try {
+      const res = await apiFetch<{ days: Record<string, DaySummary> }>(
+        `/api/calendar?year=${year}&month=${month}`
+      );
+      if (seq !== loadSeqRef.current) return;
+      setDaysData(res.days);
+    } catch {
+      // ignore transient error
+    }
   }, [year, month]);
 
   useEffect(() => {
-    loadCalendar();
+    void loadCalendar();
   }, [loadCalendar, refreshKey]);
 
   const prevMonth = () => {

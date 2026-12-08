@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowDownLeft,
   ArrowUpRight,
@@ -71,21 +71,28 @@ export function SavingsPage({
   // Net worth forms
   const [assetForm, setAssetForm] = useState({ name: '', category: 'Savings', amount: '', notes: '' });
   const [liabForm, setLiabForm] = useState({ name: '', category: 'Loans', amount: '', notes: '' });
+  const loadSeqRef = useRef(0);
 
   const loadAll = useCallback(async () => {
-    const [sRes, cRes, nwRes] = await Promise.all([
-      apiFetch<{ goals: SavingsGoalItem[]; history: SavingsHistoryItem[] }>('/api/savings'),
-      apiFetch<{ challenges: ChallengeItem[] }>('/api/challenges'),
-      apiFetch<NetWorthData>('/api/net-worth'),
-    ]);
-    setGoals(sRes.goals);
-    setHistory(sRes.history);
-    setChallenges(cRes.challenges);
-    setNetWorth(nwRes);
+    const seq = ++loadSeqRef.current;
+    try {
+      const [sRes, cRes, nwRes] = await Promise.all([
+        apiFetch<{ goals: SavingsGoalItem[]; history: SavingsHistoryItem[] }>('/api/savings'),
+        apiFetch<{ challenges: ChallengeItem[] }>('/api/challenges'),
+        apiFetch<NetWorthData>('/api/net-worth'),
+      ]);
+      if (seq !== loadSeqRef.current) return;
+      setGoals(sRes.goals);
+      setHistory(sRes.history);
+      setChallenges(cRes.challenges);
+      setNetWorth(nwRes);
+    } catch {
+      // ignore transient error
+    }
   }, []);
 
   useEffect(() => {
-    loadAll();
+    void loadAll();
   }, [loadAll, refreshKey]);
 
   const handleCreateGoal = async (e: React.FormEvent) => {
